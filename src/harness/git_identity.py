@@ -111,6 +111,38 @@ class HarnessGitManager:
         token = jwt.encode(payload, private_key, algorithm="RS256")
         return token if isinstance(token, str) else token.decode("utf-8")
 
+    @staticmethod
+    def _github_request(
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        json_body: dict[str, Any] | None = None,
+    ) -> httpx.Response:
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                with httpx.Client(
+                    timeout=20.0,
+                    transport=httpx.HTTPTransport(local_address="0.0.0.0"),
+                ) as client:
+                    if method.upper() == "GET":
+                        resp = client.get(url, headers=headers)
+                    else:
+                        resp = client.post(url, headers=headers, json=json_body)
+                if resp.status_code in (502, 503, 504) and attempt < 2:
+                    time.sleep(0.5 * (2**attempt))
+                    continue
+                return resp
+            except (httpx.TransportError, httpx.TimeoutException) as exc:
+                last_exc = exc
+                if attempt < 2:
+                    time.sleep(0.5 * (2**attempt))
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
+
     def _get_github_token(self) -> str | None:
         if self.identity.github_token:
             return self.identity.github_token
@@ -130,8 +162,7 @@ class HarnessGitManager:
                 f"https://api.github.com/app/installations/"
                 f"{self.identity.github_installation_id}/access_tokens"
             )
-            with httpx.Client(timeout=15.0) as client:
-                resp = client.post(url, headers=headers)
+            resp = self._github_request("POST", url, headers=headers)
             if resp.status_code not in (200, 201):
                 raise GitIdentityError(
                     f"Failed to exchange GitHub App installation token: {resp.status_code} {resp.text}"
@@ -181,26 +212,27 @@ class HarnessGitManager:
             "Authorization": f"Bearer {token}",
             "Accept": "application/vnd.github+json",
         }
-        with httpx.Client(timeout=15.0) as client:
-            check = client.get(
-                f"https://api.github.com/repos/{owner}/{repo_name}",
-                headers=headers,
+        check = self._github_request(
+            "GET",
+            f"https://api.github.com/repos/{owner}/{repo_name}",
+            headers=headers,
+        )
+        if check.status_code != 200:
+            create_url = (
+                f"https://api.github.com/orgs/{owner}/repos"
+                if self.identity.github_is_org
+                else "https://api.github.com/user/repos"
             )
-            if check.status_code != 200:
-                create_url = (
-                    f"https://api.github.com/orgs/{owner}/repos"
-                    if self.identity.github_is_org
-                    else "https://api.github.com/user/repos"
+            create = self._github_request(
+                "POST",
+                create_url,
+                headers=headers,
+                json_body={"name": repo_name, "private": False, "auto_init": False},
+            )
+            if create.status_code not in (200, 201):
+                raise GitIdentityError(
+                    f"Failed to create GitHub repo {owner}/{repo_name}: {create.status_code} {create.text}"
                 )
-                create = client.post(
-                    create_url,
-                    headers=headers,
-                    json={"name": repo_name, "private": False, "auto_init": False},
-                )
-                if create.status_code not in (200, 201):
-                    raise GitIdentityError(
-                        f"Failed to create GitHub repo {owner}/{repo_name}: {create.status_code} {create.text}"
-                    )
         return f"https://github.com/{owner}/{repo_name}.git"
 
     def create_issue(
@@ -224,19 +256,19 @@ class HarnessGitManager:
                 "Authorization": f"Bearer {token}",
                 "Accept": "application/vnd.github+json",
             }
-            with httpx.Client(timeout=15.0) as client:
-                resp = client.post(
-                    f"https://api.github.com/repos/{self.identity.github_owner}/{product_id}/issues",
-                    headers=headers,
-                    json={
-                        "title": title,
-                        "body": f"{body}\n\n- run_id: `{run_id}`\n- order_id: `{order_id}`",
-                    },
-                )
-                if resp.status_code in (200, 201):
-                    data = resp.json()
-                    issue_number = int(data["number"])
-                    remote_issue_url = data.get("html_url")
+            resp = self._github_request(
+                "POST",
+                f"https://api.github.com/repos/{self.identity.github_owner}/{product_id}/issues",
+                headers=headers,
+                json_body={
+                    "title": title,
+                    "body": f"{body}\n\n- run_id: `{run_id}`\n- order_id: `{order_id}`",
+                },
+            )
+            if resp.status_code in (200, 201):
+                data = resp.json()
+                issue_number = int(data["number"])
+                remote_issue_url = data.get("html_url")
 
         issue = ProductIssue(
             number=issue_number,

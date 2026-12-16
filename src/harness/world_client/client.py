@@ -212,6 +212,13 @@ class WorldMCPClient:
                 return data.get("result") or {}
             except (httpx.TransportError, httpx.TimeoutException) as exc:
                 last_exc = exc
+                loop_key = (id(asyncio.get_running_loop()), trust_env)
+                stale = self._clients_by_loop.pop(loop_key, None)
+                if stale is not None:
+                    try:
+                        await stale.aclose()
+                    except Exception:
+                        pass
                 if attempt < attempts - 1:
                     await asyncio.sleep(self.retry_base_delay * (2**attempt))
                     continue

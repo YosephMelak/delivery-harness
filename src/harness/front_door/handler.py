@@ -115,6 +115,9 @@ class FrontDoorService:
         try:
             await self.order_runner(order, product_id, self.store)
         except Exception as exc:  # noqa: BLE001
+            import traceback
+
+            traceback.print_exc()
             self.store.update_order_status(
                 order.order_id,
                 state="failed",

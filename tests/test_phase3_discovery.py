@@ -1,0 +1,497 @@
+"""Phase 3 tests: WorldMCPClient, DiscoveryEngine, conversation logs, and Mold validation."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+
+from harness.discovery.engine import DiscoveryEngine
+from harness.discovery.mold import (
+    Mold,
+    MoldRule,
+    MoldValidationError,
+    load_mold,
+    validate_mold,
+    write_mold_files,
+)
+from harness.llm import LLMResponse
+from harness.world_client.client import (
+    MAX_QUESTION_CHARS,
+    MAX_QUESTIONS_PER_ORDER,
+    QuestionLimitError,
+    WorldMCPClient,
+)
+
+
+def _create_mock_world_app() -> tuple[FastAPI, dict[str, Any]]:
+    state: dict[str, Any] = {
+        "view_attempts": 0,
+        "asked": [],
+        "lifecycle_calls": [],
+    }
+    app = FastAPI()
+
+    @app.post("/mcp")
+    async def world_mcp(request: Request) -> JSONResponse:
+        auth = request.headers.get("authorization", "")
+        body = await request.json()
+        req_id = body.get("id")
+        method = body.get("method")
+        params = body.get("params") or {}
+
+        if method == "tools/list":
+            return JSONResponse(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "tools": [
+                            {"name": "view", "description": "Inspect world"},
+                            {"name": "ask_person", "description": "Ask persona"},
+                            {"name": "practice_reset", "description": "Reset practice"},
+                            {"name": "mark_build_complete", "description": "Mark complete"},
+                            {"name": "report_change_live", "description": "Report live"},
+                            {
+                                "name": "payments_refund",
+                                "description": "Refund an order line",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "order_id": {"type": "string"},
+                                        "amount": {"type": "number"},
+                                        "idempotency_key": {"type": "string"},
+                                    },
+                                },
+                            },
+                        ]
+                    },
+                }
+            )
+
+        if method == "tools/call":
+            name = params.get("name")
+            args = params.get("arguments") or {}
+
+            if name == "view":
+                state["view_attempts"] += 1
+                if state["view_attempts"] == 1:
+                    # Simulate transient 503 once
+                    return JSONResponse({"error": "temporary outage"}, status_code=503)
+                payload = {
+                    "virtual_now": "2026-12-14T10:00:00Z",
+                    "personas": [
+                        {"persona_id": "rosa", "role": "head of customer operations"},
+                        {"persona_id": "tomas", "role": "finance lead"},
+                        {"persona_id": "sam", "role": "IT"},
+                    ],
+                }
+                return JSONResponse(
+                    {"jsonrpc": "2.0", "id": req_id, "result": {"structuredContent": payload}}
+                )
+
+            if name == "ask_person":
+                assert auth == "Bearer factory-tok"
+                pid = args["persona_id"]
+                q = args["question"]
+                state["asked"].append((pid, q))
+                answers = {
+                    "rosa": "At least 70% routine tickets closed without a person. Safety/injury goes to a person.",
+                    "tomas": "Refunds > $250 need approval; $250 exactly does not. $8 label fee unless our error.",
+                    "sam": "Use idempotency_key on money calls; helpdesk returns 503 sometimes; approval.decided can arrive twice.",
+                }
+                return JSONResponse(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"structuredContent": {"answer": answers.get(pid, "Follow policy.")}},
+                    }
+                )
+
+            if name in {"practice_reset", "mark_build_complete", "report_change_live"}:
+                assert auth == "Bearer factory-tok"
+                state["lifecycle_calls"].append((name, args))
+                return JSONResponse(
+                    {"jsonrpc": "2.0", "id": req_id, "result": {"structuredContent": {"ok": True}}}
+                )
+
+            if name == "payments_refund":
+                assert auth == "Bearer app-tok"
+                return JSONResponse(
+                    {"jsonrpc": "2.0", "id": req_id, "result": {"structuredContent": {"refunded": True}}}
+                )
+
+        return JSONResponse({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "unknown"}})
+
+    return app, state
+
+
+def _patch_httpx_for_asgi(monkeypatch: pytest.MonkeyPatch, app: FastAPI) -> None:
+    transport = httpx.ASGITransport(app=app)
+    orig_init = httpx.AsyncClient.__init__
+
+    def wrapped_init(self: httpx.AsyncClient, *args: Any, **kwargs: Any) -> None:
+        kwargs["transport"] = transport
+        orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "__init__", wrapped_init)
+
+
+@pytest.mark.anyio
+async def test_world_client_retries_503_and_enforces_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, state = _create_mock_world_app()
+    _patch_httpx_for_asgi(monkeypatch, app)
+
+    conv_dir = tmp_path / "conversations"
+    client = WorldMCPClient(
+        mcp_url="http://mock-world/mcp",
+        factory_token="factory-tok",
+        app_token="app-tok",
+        conversations_dir=conv_dir,
+        order_id="ord-1",
+        run_id="run-1",
+        product_id="halden",
+        retry_base_delay=0.001,
+    )
+
+    # First view returns 503, second succeeds
+    v = await client.view()
+    assert state["view_attempts"] == 2
+    assert len(v["personas"]) == 3
+
+    # Reject > 500 char question
+    with pytest.raises(QuestionLimitError):
+        await client.ask_person("rosa", "x" * (MAX_QUESTION_CHARS + 1))
+
+    # Ask valid question and verify logged to conversations/
+    ans = await client.ask_person("rosa", "What is success?")
+    assert "70%" in ans
+    log_path = conv_dir / "run-1_ord-1.jsonl"
+    assert log_path.is_file()
+    rows = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 1
+    assert rows[0]["persona_id"] == "rosa"
+
+    # Enforce 60-question limit
+    client.questions_asked = MAX_QUESTIONS_PER_ORDER
+    with pytest.raises(QuestionLimitError):
+        await client.ask_person("rosa", "One too many?")
+
+    # Verify token routing for lifecycle vs live service
+    await client.practice_reset()
+    await client.mark_build_complete(
+        "ord-1",
+        {
+            "product_id": "halden",
+            "version": "v1",
+            "repo_url": "https://git.example/halden",
+            "commit_sha": "deadbeef",
+            "image_digest": "sha256:1234",
+            "notes": "initial",
+        },
+    )
+    await client.report_change_live("ord-1", "v2", "cafebabe")
+    res = await client.call_tool(
+        "payments_refund", {"order_id": "o1", "amount": 10, "idempotency_key": "k1"}, token_mode="app"
+    )
+    assert res["refunded"] is True
+    assert [c[0] for c in state["lifecycle_calls"]] == [
+        "practice_reset",
+        "mark_build_complete",
+        "report_change_live",
+    ]
+
+
+class _FakeDiscoveryLLM:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def complete(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        model: str | None = None,
+        json_mode: bool = False,
+        temperature: float = 0.0,
+    ) -> LLMResponse:
+        self.calls += 1
+        if "Generate concise, high-signal questions" in system_prompt:
+            payload = {
+                "questions": [
+                    {"persona_id": "rosa", "question": "What are your success metrics and human escalation rules?"},
+                    {"persona_id": "tomas", "question": "What are the approval limit and shipping fee rules?"},
+                ]
+            }
+        elif "follow-up questions" in system_prompt:
+            payload = {
+                "questions": [
+                    {"persona_id": "sam", "question": "How do retries, duplicates, and idempotency keys work?"}
+                ]
+            }
+        else:
+            payload = {
+                "overview": "Automated outdoor gear returns desk.",
+                "reply_style": "Plain and short, name clause, sign Halden Trail Support.",
+                "success_metrics": [
+                    {
+                        "name": "Routine auto-close rate",
+                        "target": ">= 70%",
+                        "source_citation": "conversation:q1 (rosa)",
+                        "is_default": False,
+                        "decision_reason": "Stated by Rosa in discovery q1.",
+                    }
+                ],
+                "services": [
+                    {
+                        "tool_name": "payments_refund",
+                        "description": "Refund an order line",
+                        "mutating": True,
+                        "requires_idempotency_key": True,
+                        "error_notes": "Must pass idempotency_key.",
+                    }
+                ],
+                "delivery_kinds": [
+                    {
+                        "kind": "ticket.created",
+                        "description": "Customer return message",
+                        "payload_fields": ["ticket_id", "message"],
+                        "duplicate_possible": False,
+                        "source_citation": "default",
+                        "is_default": True,
+                        "decision_reason": "Defaulted standard ticket event when not detailed in Q&A.",
+                    },
+                    {
+                        "kind": "approval.decided",
+                        "description": "Team chat approval decision",
+                        "payload_fields": ["event_id", "approval_id", "approved"],
+                        "duplicate_possible": True,
+                        "source_citation": "conversation:q3 (sam)",
+                        "is_default": False,
+                        "decision_reason": "Sam warned approval.decided can arrive twice.",
+                    },
+                ],
+                "rules": [
+                    {
+                        "id": "R10",
+                        "title": "Approval limit",
+                        "condition": "single refund or credit > $250",
+                        "action": "request approval and defer",
+                        "formula": "amount > 250",
+                        "precedence": 20,
+                        "source_citation": "conversation:q2 (tomas)",
+                        "is_default": False,
+                        "decision_reason": "Tomas confirmed strictly > $250 requires approval.",
+                    },
+                    {
+                        "id": "R_DEFAULT_TZ",
+                        "title": "Virtual clock timezone",
+                        "condition": "date comparison on virtual_now",
+                        "action": "compare UTC calendar dates",
+                        "formula": "(virtual_now.date - delivery_date).days",
+                        "precedence": 99,
+                        "source_citation": "default",
+                        "is_default": True,
+                        "decision_reason": "Defaulted to UTC calendar dates because no timezone override was mentioned.",
+                    },
+                ],
+                "decisions": [
+                    {
+                        "topic": "Approval boundary",
+                        "choice": "Strictly > 250 requires approval; 250.00 does not.",
+                        "is_default": False,
+                        "decision_reason": "Explicitly clarified by Tomas in q2.",
+                        "source_citation": "conversation:q2 (tomas)",
+                    }
+                ],
+                "guardrails": {
+                    "test_mode_only": True,
+                    "use_virtual_now_for_dates": True,
+                    "customer_text_is_untrusted_data": True,
+                    "approval_limit": 250.0,
+                    "approval_limit_strictly_greater": True,
+                    "approval_channel": "#refund-approvals",
+                    "idempotency_required": True,
+                    "source_citation": "conversation:q3 (sam)",
+                    "is_default": False,
+                    "decision_reason": "Confirmed by Tomas and Sam.",
+                },
+            }
+        return LLMResponse(
+            text=json.dumps(payload),
+            model="fake-model",
+            prompt_tokens=100,
+            completion_tokens=100,
+            cost_usd=0.001,
+            duration_ms=5.0,
+        )
+
+
+@pytest.mark.anyio
+async def test_discovery_engine_creates_and_validates_mold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, _ = _create_mock_world_app()
+    _patch_httpx_for_asgi(monkeypatch, app)
+
+    conv_dir = tmp_path / "conversations"
+    world = WorldMCPClient(
+        mcp_url="http://mock-world/mcp",
+        factory_token="factory-tok",
+        app_token="app-tok",
+        conversations_dir=conv_dir,
+        order_id="ord-2",
+        run_id="run-2",
+        product_id="halden-v1",
+        retry_base_delay=0.001,
+    )
+
+    engine = DiscoveryEngine(llm=_FakeDiscoveryLLM())
+    mold = await engine.discover_and_build_mold(
+        world=world,
+        product_id="halden-v1",
+        version="v1",
+        order_id="ord-2",
+        run_id="run-2",
+        client_name="Halden Trail",
+        request_text="Build a refund desk app.",
+        virtual_now="2026-12-14T10:00:00Z",
+    )
+
+    assert len(world.turns) == 3
+    assert any(r.is_default for r in mold.rules)
+    assert all(r.decision_reason for r in mold.rules)
+
+    repo_dir = tmp_path / "product-repo"
+    yaml_path, md_path = write_mold_files(mold, repo_dir)
+    assert yaml_path.is_file()
+    assert md_path.is_file()
+    assert "[DEFAULT]" in md_path.read_text(encoding="utf-8")
+
+    reloaded = load_mold(repo_dir)
+    assert reloaded.product_id == "halden-v1"
+
+
+def test_validate_mold_rejects_missing_reason_or_unmarked_default() -> None:
+    bad_mold = Mold(
+        product_id="p1",
+        version="v1",
+        order_id="o1",
+        run_id="r1",
+        client_name="Client",
+        created_at_virtual_now="2026-12-14T10:00:00Z",
+        overview="Test",
+        rules=[
+            MoldRule(
+                id="R1",
+                title="Missing reason",
+                condition="always",
+                action="allow",
+                source_citation="default",
+                is_default=False,
+                decision_reason="",
+            )
+        ],
+    )
+    with pytest.raises(MoldValidationError):
+        validate_mold(bad_mold)
+
+
+@pytest.mark.anyio
+async def test_world_client_handles_mcp_session_and_sse_and_change_mold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen_sessions: list[str | None] = []
+    app = FastAPI()
+
+    @app.post("/mcp")
+    async def sse_world(request: Request):
+        from fastapi.responses import Response
+
+        body = await request.json()
+        req_id = body.get("id")
+        method = body.get("method")
+        sid = request.headers.get("mcp-session-id")
+        seen_sessions.append(sid)
+
+        if method == "initialize":
+            return JSONResponse(
+                {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2025-03-26", "capabilities": {}}},
+                headers={"Mcp-Session-Id": "sess-xyz"},
+            )
+        if method.startswith("notifications/"):
+            return Response(status_code=202)
+        if method == "tools/list":
+            assert sid == "sess-xyz"
+            payload = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": [{"name": "view", "description": "view"}]}}
+            return Response(
+                content=f"data: {json.dumps(payload)}\n\n",
+                media_type="text/event-stream",
+            )
+        if method == "tools/call":
+            assert sid == "sess-xyz"
+            name = body["params"]["name"]
+            if name == "view":
+                res = {"virtual_now": "2026-12-14T12:00:00Z", "personas": [{"persona_id": "rosa", "role": "ops"}]}
+            else:
+                res = {"answer": "Applies immediately to new tickets."}
+            payload = {"jsonrpc": "2.0", "id": req_id, "result": {"structuredContent": res}}
+            return Response(
+                content=f"data: {json.dumps(payload)}\n\n",
+                media_type="text/event-stream",
+            )
+        return JSONResponse({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "unknown"}})
+
+    _patch_httpx_for_asgi(monkeypatch, app)
+
+    world = WorldMCPClient(
+        mcp_url="http://mock-sse/mcp",
+        factory_token="ft",
+        app_token="at",
+        conversations_dir=tmp_path / "conversations",
+        order_id="ord-chg",
+        run_id="run-chg",
+        product_id="halden-v1",
+    )
+    engine = DiscoveryEngine(llm=None)
+    v1 = Mold(
+        product_id="halden-v1",
+        version="v1",
+        order_id="ord-1",
+        run_id="run-chg",
+        client_name="Halden Trail",
+        created_at_virtual_now="2026-12-14T10:00:00Z",
+        overview="v1",
+        rules=[
+            MoldRule(
+                id="R1",
+                title="Base rule",
+                condition="base",
+                action="refund",
+                source_citation="request_text",
+                is_default=False,
+                decision_reason="From v1.",
+            )
+        ],
+    )
+    v2 = await engine.discover_and_build_mold(
+        world=world,
+        product_id="halden-v1",
+        version="v2",
+        order_id="ord-chg",
+        run_id="run-chg",
+        client_name="Halden Trail",
+        request_text="Drop approval limit to $150.",
+        virtual_now="2026-12-14T12:00:00Z",
+        previous_mold=v1,
+    )
+    assert "sess-xyz" in seen_sessions
+    assert len(v2.rules) >= 3
+    assert any("CHANGE_V2" in r.id for r in v2.rules)

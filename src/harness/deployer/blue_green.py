@@ -1,0 +1,257 @@
+"""Zero-downtime Blue-Green deployer and live Traffic Channel forwarder."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import socket
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from harness.front_door.models import DeliverInput, DeliverOutput
+
+
+class DeploymentError(RuntimeError):
+    """Raised when starting, health-checking, or routing to a product version fails."""
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+@dataclass
+class DeploymentSlot:
+    """Represents one running version of a deployed product."""
+
+    product_id: str
+    version: str
+    commit_sha: str
+    port: int
+    base_url: str
+    process: subprocess.Popen[bytes]
+    in_flight: int = 0
+
+
+class BlueGreenDeployer:
+    """Manages product app subprocesses, health checks, atomic switching, and traffic forwarding."""
+
+    def __init__(
+        self,
+        *,
+        workdir: Path,
+        health_timeout_seconds: float = 20.0,
+        drain_timeout_seconds: float = 15.0,
+        delivery_timeout_seconds: float = 100.0,
+    ) -> None:
+        self.workdir = workdir
+        self.health_timeout_seconds = health_timeout_seconds
+        self.drain_timeout_seconds = drain_timeout_seconds
+        self.delivery_timeout_seconds = delivery_timeout_seconds
+        self._active_slots: dict[str, DeploymentSlot] = {}
+        self._draining_slots: list[DeploymentSlot] = []
+        self._lock = asyncio.Lock()
+
+    def get_active_slot(self, product_id: str) -> DeploymentSlot | None:
+        return self._active_slots.get(product_id)
+
+    async def deploy_and_switch(
+        self,
+        *,
+        product_id: str,
+        version: str,
+        commit_sha: str,
+        repo_dir: Path,
+        world_mcp_url: str,
+        app_token: str,
+        extra_env: dict[str, str] | None = None,
+    ) -> DeploymentSlot:
+        """Start the new version beside the old one, verify health, swap atomically, and drain old."""
+        port = _find_free_port()
+        base_url = f"http://127.0.0.1:{port}"
+        state_db = self.workdir / "state" / f"{product_id}_app.db"
+        state_db.parent.mkdir(parents=True, exist_ok=True)
+
+        env = os.environ.copy()
+        env["APP_VERSION"] = version
+        env["APP_STATE_DB"] = str(state_db.resolve())
+        env["WORLD_MCP_URL"] = world_mcp_url
+        env["WORLD_TOKEN"] = app_token
+        env["PYTHONPATH"] = str(repo_dir.resolve())
+        if os.environ.get("SIMHOURS_MODEL_OPENAI_BASE_URL") or os.environ.get("HARNESS_MODEL_OPENAI_BASE_URL"):
+            env.setdefault(
+                "APP_MODEL_OPENAI_BASE_URL",
+                os.environ.get("SIMHOURS_MODEL_OPENAI_BASE_URL")
+                or os.environ.get("HARNESS_MODEL_OPENAI_BASE_URL", ""),
+            )
+        if os.environ.get("SIMHOURS_MODEL_API_KEY") or os.environ.get("HARNESS_MODEL_API_KEY"):
+            env.setdefault(
+                "APP_MODEL_API_KEY",
+                os.environ.get("SIMHOURS_MODEL_API_KEY")
+                or os.environ.get("HARNESS_MODEL_API_KEY", ""),
+            )
+        if os.environ.get("HARNESS_FAST_MODEL") or os.environ.get("HARNESS_DEFAULT_MODEL"):
+            env.setdefault(
+                "APP_MODEL_NAME",
+                os.environ.get("HARNESS_FAST_MODEL")
+                or os.environ.get("HARNESS_DEFAULT_MODEL", ""),
+            )
+        if extra_env:
+            env.update(extra_env)
+
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "uvicorn",
+                "app:app",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--log-level",
+                "warning",
+            ],
+            cwd=str(repo_dir),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+        new_slot = DeploymentSlot(
+            product_id=product_id,
+            version=version,
+            commit_sha=commit_sha,
+            port=port,
+            base_url=base_url,
+            process=proc,
+        )
+
+        try:
+            await self._wait_for_healthy(new_slot)
+        except Exception:
+            self._terminate_slot(new_slot)
+            raise
+
+        old_slot: DeploymentSlot | None = None
+        async with self._lock:
+            old_slot = self._active_slots.get(product_id)
+            self._active_slots[product_id] = new_slot
+            if old_slot is not None:
+                self._draining_slots.append(old_slot)
+
+        if old_slot is not None:
+            drain_task = asyncio.create_task(self._drain_and_stop(old_slot))
+            # Don't block caller if in-flight requests are finishing; clean up smoothly
+            drain_task.add_done_callback(lambda _: None)
+
+        return new_slot
+
+    async def _wait_for_healthy(self, slot: DeploymentSlot) -> None:
+        deadline = time.monotonic() + self.health_timeout_seconds
+        last_err = ""
+        while time.monotonic() < deadline:
+            if slot.process.poll() is not None:
+                stderr = (
+                    slot.process.stderr.read().decode("utf-8", errors="replace")
+                    if slot.process.stderr
+                    else ""
+                )
+                raise DeploymentError(
+                    f"Product {slot.product_id} {slot.version} exited during startup: {stderr}"
+                )
+            try:
+                async with httpx.AsyncClient(timeout=2.0, trust_env=False) as client:
+                    resp = await client.get(f"{slot.base_url}/health")
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if data.get("status") == "ok" and data.get("version") == slot.version:
+                        return
+                last_err = f"HTTP {resp.status_code}: {resp.text}"
+            except Exception as exc:  # noqa: BLE001
+                last_err = str(exc)
+            await asyncio.sleep(0.1)
+
+        raise DeploymentError(
+            f"Health check timed out for {slot.product_id} {slot.version}: {last_err}"
+        )
+
+    async def _drain_and_stop(self, old_slot: DeploymentSlot) -> None:
+        deadline = time.monotonic() + self.drain_timeout_seconds
+        while old_slot.in_flight > 0 and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        self._terminate_slot(old_slot)
+        async with self._lock:
+            if old_slot in self._draining_slots:
+                self._draining_slots.remove(old_slot)
+
+    @staticmethod
+    def _terminate_slot(slot: DeploymentSlot) -> None:
+        if slot.process.poll() is None:
+            slot.process.terminate()
+            try:
+                slot.process.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                slot.process.kill()
+                slot.process.wait(timeout=2.0)
+
+    async def route_delivery(self, delivery: DeliverInput) -> DeliverOutput:
+        """Forward a deliver call to the active live version, preserving in-flight slots."""
+        async with self._lock:
+            slot = self._active_slots.get(delivery.product_id)
+            if slot is None:
+                return DeliverOutput(
+                    request_id=delivery.request_id,
+                    status="rejected",
+                    served_by_version="unassigned",
+                    summary=f"No live deployment active for product_id={delivery.product_id}.",
+                )
+            slot.in_flight += 1
+
+        try:
+            async with httpx.AsyncClient(
+                timeout=self.delivery_timeout_seconds, trust_env=False
+            ) as client:
+                resp = await client.post(
+                    f"{slot.base_url}/deliver",
+                    json={
+                        "request_id": delivery.request_id,
+                        "kind": delivery.kind,
+                        "virtual_now": delivery.virtual_now,
+                        "payload": delivery.payload,
+                    },
+                )
+            resp.raise_for_status()
+            data: dict[str, Any] = resp.json()
+            return DeliverOutput(
+                request_id=delivery.request_id,
+                status=data.get("status", "handled"),
+                served_by_version=str(data.get("served_by_version") or slot.version),
+                summary=str(data.get("summary") or ""),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return DeliverOutput(
+                request_id=delivery.request_id,
+                status="rejected",
+                served_by_version=slot.version,
+                summary=f"Delivery error on {slot.version}: {exc}",
+            )
+        finally:
+            async with self._lock:
+                slot.in_flight = max(0, slot.in_flight - 1)
+
+    async def shutdown_all(self) -> None:
+        """Stop all active and draining product subprocesses cleanly."""
+        async with self._lock:
+            slots = list(self._active_slots.values()) + list(self._draining_slots)
+            self._active_slots.clear()
+            self._draining_slots.clear()
+        for slot in slots:
+            self._terminate_slot(slot)

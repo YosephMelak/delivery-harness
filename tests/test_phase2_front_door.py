@@ -1,0 +1,408 @@
+"""Phase 2 tests: RFC 2104 HMAC auth, MCP protocol, and Factory contract v1 tools."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from harness.config import load_config
+from harness.front_door.app import create_app
+from harness.front_door.auth import (
+    compute_simhours_signature,
+    compute_standard_webhook_signature,
+)
+from harness.front_door.models import DeliverInput, DeliverOutput, SubmitOrderInput
+from harness.front_door.relay import SimHoursRelayWorker
+from harness.front_door.store import FrontDoorStore
+
+SECRET = "test-registration-secret-123"
+
+
+def _signed_post(
+    client: TestClient,
+    path: str,
+    payload: dict,
+    *,
+    secret: str = SECRET,
+    timestamp: int | None = None,
+    override_sig: str | None = None,
+    override_bearer: str | None = None,
+):
+    raw_body = json.dumps(payload).encode("utf-8")
+    ts = int(time.time()) if timestamp is None else timestamp
+    sig = override_sig or compute_simhours_signature(secret, ts, raw_body)
+    bearer = override_bearer if override_bearer is not None else f"Bearer {secret}"
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": bearer,
+        "X-SimHours-Signature": f"t={ts},v1={sig}",
+    }
+    return client.post(path, content=raw_body, headers=headers)
+
+
+def test_auth_rejects_missing_bad_or_stale_signatures(tmp_path: Path) -> None:
+    cfg = load_config(
+        {"SIMHOURS_WORKDIR": str(tmp_path), "SIMHOURS_REGISTRATION_SECRET": SECRET}
+    )
+    app = create_app(cfg, deliveries_dir=tmp_path / "deliveries", allow_unauth_local=False)
+    client = TestClient(app)
+
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+
+    # Missing auth headers
+    assert client.post("/mcp", json=body).status_code == 401
+    # Wrong Bearer
+    assert _signed_post(client, "/mcp", body, override_bearer="Bearer wrong").status_code == 401
+    # Tampered signature
+    assert _signed_post(client, "/mcp", body, override_sig="deadbeef").status_code == 401
+    # Stale timestamp
+    assert _signed_post(client, "/mcp", body, timestamp=int(time.time()) - 1000).status_code == 401
+    # Valid auth
+    resp = _signed_post(client, "/mcp", body)
+    assert resp.status_code == 200
+    tool_names = [t["name"] for t in resp.json()["result"]["tools"]]
+    assert tool_names == ["describe", "submit_order", "order_status", "deliver"]
+
+
+def test_mcp_initialize_and_describe_contract(tmp_path: Path) -> None:
+    cfg = load_config(
+        {
+            "SIMHOURS_WORKDIR": str(tmp_path),
+            "SIMHOURS_REGISTRATION_SECRET": SECRET,
+            "HARNESS_NAME": "halden-harness",
+            "HARNESS_VERSION": "0.1.0",
+        }
+    )
+    app = create_app(cfg, deliveries_dir=tmp_path / "deliveries", allow_unauth_local=False)
+    client = TestClient(app)
+
+    init_resp = _signed_post(
+        client, "/", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+    )
+    assert init_resp.status_code == 200
+    assert "tools" in init_resp.json()["result"]["capabilities"]
+
+    desc_resp = _signed_post(
+        client,
+        "/mcp",
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "describe", "arguments": {}},
+        },
+    )
+    assert desc_resp.status_code == 200
+    data = desc_resp.json()["result"]["structuredContent"]
+    assert data["contract_version"] == "1"
+    assert data["name"] == "halden-harness"
+    assert isinstance(data["harnesses"], list)
+    assert isinstance(data["models"], list)
+
+
+def test_submit_order_is_idempotent_and_runs_in_background(tmp_path: Path) -> None:
+    cfg = load_config(
+        {"SIMHOURS_WORKDIR": str(tmp_path), "SIMHOURS_REGISTRATION_SECRET": SECRET}
+    )
+    runner_calls: list[str] = []
+
+    async def fake_runner(
+        order: SubmitOrderInput, product_id: str, store: FrontDoorStore
+    ) -> None:
+        runner_calls.append(order.order_id)
+        store.update_order_status(
+            order.order_id,
+            state="live",
+            stage="deployed",
+            note="ready",
+            release={"product_id": product_id, "version": "v1", "commit_sha": "abc123"},
+        )
+
+    app = create_app(
+        cfg,
+        order_runner=fake_runner,
+        deliveries_dir=tmp_path / "deliveries",
+        allow_unauth_local=False,
+    )
+    with TestClient(app) as client:
+        order_args = {
+            "order_id": "ord-1",
+            "run_id": "run-7",
+            "kind": "new_product",
+            "client_name": "Halden Trail",
+            "request_text": "Build a refund app.",
+            "world": {
+                "mcp_url": "https://world.example/mcp",
+                "factory_token": "ftok",
+                "app_token": "atok",
+                "expires_at": "2026-12-20T00:00:00Z",
+            },
+            "virtual_now": "2026-12-14T10:00:00Z",
+        }
+
+        first = _signed_post(
+            client,
+            "/mcp",
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {"name": "submit_order", "arguments": order_args},
+            },
+        )
+        second = _signed_post(
+            client,
+            "/mcp",
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {"name": "submit_order", "arguments": order_args},
+            },
+        )
+        assert first.status_code == 200
+        assert second.status_code == 200
+        out1 = first.json()["result"]["structuredContent"]
+        out2 = second.json()["result"]["structuredContent"]
+        assert out1 == out2
+        assert out1["accepted"] is True
+
+        # Wait briefly for background task inside TestClient event loop
+        status_resp = _signed_post(
+            client,
+            "/mcp",
+            {
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {"name": "order_status", "arguments": {"order_id": "ord-1"}},
+            },
+        )
+        assert status_resp.status_code == 200
+        st = status_resp.json()["result"]["structuredContent"]
+        assert st["state"] in {"queued", "discovering", "building", "testing", "deploying", "live"}
+        assert len(runner_calls) == 1
+
+
+def test_deliver_is_idempotent_and_logs_deliveries(tmp_path: Path) -> None:
+    cfg = load_config(
+        {"SIMHOURS_WORKDIR": str(tmp_path), "SIMHOURS_REGISTRATION_SECRET": SECRET}
+    )
+    deliver_calls: list[str] = []
+
+    async def fake_router(inp: DeliverInput) -> DeliverOutput:
+        deliver_calls.append(inp.request_id)
+        await asyncio.sleep(0.02)
+        return DeliverOutput(
+            request_id=inp.request_id,
+            status="handled",
+            served_by_version="v1",
+            summary=f"Handled {inp.kind}",
+        )
+
+    deliveries_dir = tmp_path / "deliveries"
+    app = create_app(
+        cfg,
+        delivery_router=fake_router,
+        deliveries_dir=deliveries_dir,
+        allow_unauth_local=False,
+    )
+    client = TestClient(app)
+
+    # First register a product->run mapping via submit_order
+    _signed_post(
+        client,
+        "/mcp",
+        {
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {
+                "name": "submit_order",
+                "arguments": {
+                    "order_id": "ord-2",
+                    "run_id": "run-99",
+                    "kind": "new_product",
+                    "product_id": "halden-v1",
+                    "client_name": "Halden Trail",
+                    "request_text": "Refunds",
+                    "world": {
+                        "mcp_url": "https://world.example/mcp",
+                        "factory_token": "ft",
+                        "app_token": "at",
+                    },
+                    "virtual_now": "2026-12-14T10:00:00Z",
+                },
+            },
+        },
+    )
+
+    deliver_req = {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "tools/call",
+        "params": {
+            "name": "deliver",
+            "arguments": {
+                "product_id": "halden-v1",
+                "request_id": "req-abc",
+                "kind": "ticket.created",
+                "virtual_now": "2026-12-14T10:05:00Z",
+                "payload": {"ticket_id": "t-1"},
+            },
+        },
+    }
+
+    r1 = _signed_post(client, "/mcp", deliver_req)
+    r2 = _signed_post(client, "/mcp", deliver_req)
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+    out1 = r1.json()["result"]["structuredContent"]
+    out2 = r2.json()["result"]["structuredContent"]
+    assert out1 == out2
+    assert out1["served_by_version"] == "v1"
+    assert out1["status"] == "handled"
+    assert len(deliver_calls) == 1
+
+    # Verify delivery log file written
+    log_file = deliveries_dir / "run-99.jsonl"
+    assert log_file.is_file()
+    lines = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+    assert len(lines) == 1
+    assert lines[0]["request_id"] == "req-abc"
+    assert lines[0]["served_by_version"] == "v1"
+    assert lines[0]["status"] == "handled"
+
+
+def test_standard_webhooks_whsec_auth_and_world_webhook_route(tmp_path: Path) -> None:
+    import base64
+
+    whsec = "whsec_" + base64.b64encode(b"super-secret-signing-bytes-32len").decode("ascii")
+    world_whsec = "whsec_" + base64.b64encode(b"world-webhook-secret-bytes-32len").decode("ascii")
+
+    cfg = load_config({"SIMHOURS_WORKDIR": str(tmp_path), "SIMHOURS_SIGNING_SECRET": whsec})
+    routed: list[DeliverInput] = []
+
+    async def fake_router(inp: DeliverInput) -> DeliverOutput:
+        routed.append(inp)
+        return DeliverOutput(
+            request_id=inp.request_id,
+            status="handled",
+            served_by_version="v1",
+            summary="x" * 2500,  # verify truncated to <= 2000 chars
+        )
+
+    app = create_app(
+        cfg,
+        delivery_router=fake_router,
+        deliveries_dir=tmp_path / "deliveries",
+        allow_unauth_local=False,
+    )
+    client = TestClient(app)
+
+    # Signed Standard Webhooks MCP submit_order
+    order_req = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "submit_order",
+            "arguments": {
+                "order_id": "ord-sw",
+                "run_id": "run-sw",
+                "kind": "new_product",
+                "product_id": "prod-sw",
+                "client_name": "Halden Trail",
+                "request_text": "Refunds",
+                "world": {
+                    "mcp_url": "https://world.example/mcp",
+                    "factory_token": "ft",
+                    "app_token": "at",
+                    "webhook_secret": world_whsec,
+                },
+                "virtual_now": "2026-12-15T10:00:00Z",
+            },
+        },
+    }
+    raw_order = json.dumps(order_req).encode("utf-8")
+    ts = int(time.time())
+    sig = compute_standard_webhook_signature(whsec, "msg-order-1", ts, raw_order)
+    r_ord = client.post(
+        "/mcp",
+        content=raw_order,
+        headers={
+            "Content-Type": "application/json",
+            "webhook-id": "msg-order-1",
+            "webhook-timestamp": str(ts),
+            "webhook-signature": sig,
+        },
+    )
+    assert r_ord.status_code == 200
+
+    # Signed Standard Webhooks world approval.decided -> /webhook/prod-sw
+    wh_body = json.dumps(
+        {
+            "type": "approval.decided",
+            "timestamp": "2026-12-15T10:05:00Z",
+            "data": {"approval_id": "ap-1", "amount": 300, "decision": "approved", "by": "tomas"},
+        }
+    ).encode("utf-8")
+    wh_sig = compute_standard_webhook_signature(world_whsec, "wh-ev-1", ts, wh_body)
+    r_wh1 = client.post(
+        "/webhook/prod-sw",
+        content=wh_body,
+        headers={
+            "Content-Type": "application/json",
+            "webhook-id": "wh-ev-1",
+            "webhook-timestamp": str(ts),
+            "webhook-signature": wh_sig,
+        },
+    )
+    r_wh2 = client.post(
+        "/webhook/prod-sw",
+        content=wh_body,
+        headers={
+            "Content-Type": "application/json",
+            "webhook-id": "wh-ev-1",
+            "webhook-timestamp": str(ts),
+            "webhook-signature": wh_sig,
+        },
+    )
+    assert r_wh1.status_code == 200
+    assert r_wh2.status_code == 200
+    assert len(r_wh1.json()["summary"]) <= 2000
+    assert len(routed) == 1
+    assert routed[0].payload["approved"] is True
+
+
+def test_relay_worker_dispatches_health_call_and_webhook(tmp_path: Path) -> None:
+    import asyncio
+
+    cfg = load_config({"SIMHOURS_WORKDIR": str(tmp_path)})
+    app = create_app(cfg, deliveries_dir=tmp_path / "deliveries", allow_unauth_local=True)
+    worker = SimHoursRelayWorker(service=app.state.service, relay_key="swrelay.v1.test")
+
+    health_out = asyncio.run(worker.process_one_message({"kind": "health"}))
+    assert health_out["ok"] is True
+    assert health_out["contract_version"] == "1"
+
+    call_out = asyncio.run(
+        worker.process_one_message(
+            {"kind": "call", "payload": {"method": "tools/call", "params": {"name": "describe", "arguments": {}}}}
+        )
+    )
+    assert call_out["contract_version"] == "1"
+
+    # Exact Sim Hours relay envelope format (`tool` + `args`)
+    simhours_msg = {
+        "kind": "call",
+        "message_id": "msg_123",
+        "tool": "order_status",
+        "args": {"order_id": "missing-ord"},
+    }
+    st_out = asyncio.run(worker.process_one_message(simhours_msg))
+    assert st_out["state"] == "failed"

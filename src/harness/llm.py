@@ -50,7 +50,7 @@ class GatewayLLMClient:
         endpoint: ModelEndpointConfig,
         guardrails: RunGuardrails,
         *,
-        timeout_seconds: float = 75.0,
+        timeout_seconds: float = 30.0,
     ) -> None:
         self.endpoint = endpoint
         self.guardrails = guardrails
@@ -145,14 +145,27 @@ class GatewayLLMClient:
                 try:
                     res = await client.post(url, headers=headers, json=body)
                 except (httpx.TimeoutException, httpx.TransportError) as exc:
-                    if attempt < 1:
-                        print(f"[LLM] {type(exc).__name__} on {model}; retrying (attempt {attempt + 1})", flush=True)
-                        await asyncio.sleep(2.0 * (attempt + 1))
-                        continue
                     import os
                     fb_url = os.environ.get("HARNESS_FALLBACK_OPENAI_BASE_URL", "").strip()
                     fb_key = os.environ.get("HARNESS_FALLBACK_API_KEY", "").strip()
                     fb_model = os.environ.get("HARNESS_FALLBACK_MODEL", "").strip()
+                    if isinstance(exc, httpx.TimeoutException) and fb_url and fb_key and fb_model and base_url != fb_url:
+                        print(f"[LLM] Switching from {model} ({type(exc).__name__}) to fallback {fb_model}", flush=True)
+                        return await self._call_openai(
+                            base_url=fb_url,
+                            api_key=fb_key,
+                            model=fb_model,
+                            system_prompt=system_prompt,
+                            user_prompt=user_prompt,
+                            json_mode=json_mode,
+                            temperature=temperature,
+                            started=started,
+                            max_tokens=max_tokens,
+                        )
+                    if attempt < 1:
+                        print(f"[LLM] {type(exc).__name__} on {model}; retrying (attempt {attempt + 1})", flush=True)
+                        await asyncio.sleep(2.0 * (attempt + 1))
+                        continue
                     if fb_url and fb_key and fb_model and base_url != fb_url:
                         print(f"[LLM] Switching from {model} ({type(exc).__name__}) to fallback {fb_model}", flush=True)
                         return await self._call_openai(

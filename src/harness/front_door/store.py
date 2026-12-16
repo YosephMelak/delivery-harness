@@ -40,7 +40,7 @@ class FrontDoorStore:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS orders (
-                    order_id TEXT PRIMARY KEY,
+                    order_id TEXT NOT NULL,
                     run_id TEXT NOT NULL,
                     kind TEXT NOT NULL,
                     product_id TEXT NOT NULL,
@@ -55,7 +55,8 @@ class FrontDoorStore:
                     release_json TEXT,
                     response_json TEXT NOT NULL,
                     created_at_utc TEXT NOT NULL,
-                    updated_at_utc TEXT NOT NULL
+                    updated_at_utc TEXT NOT NULL,
+                    PRIMARY KEY (run_id, order_id)
                 );
 
                 CREATE TABLE IF NOT EXISTS deliveries (
@@ -86,6 +87,40 @@ class FrontDoorStore:
             }
             if "webhook_secret" not in cols:
                 conn.execute("ALTER TABLE product_runs ADD COLUMN webhook_secret TEXT")
+            order_info = conn.execute("PRAGMA table_info(orders)").fetchall()
+            pk_cols = [r["name"] for r in order_info if r["pk"] > 0]
+            if pk_cols == ["order_id"]:
+                conn.executescript(
+                    """
+                    CREATE TABLE orders_v2 (
+                        order_id TEXT NOT NULL,
+                        run_id TEXT NOT NULL,
+                        kind TEXT NOT NULL,
+                        product_id TEXT NOT NULL,
+                        client_name TEXT NOT NULL,
+                        request_text TEXT NOT NULL,
+                        world_json TEXT NOT NULL,
+                        virtual_now TEXT NOT NULL,
+                        model_gateway_json TEXT,
+                        state TEXT NOT NULL,
+                        stage TEXT NOT NULL,
+                        note TEXT NOT NULL,
+                        release_json TEXT,
+                        response_json TEXT NOT NULL,
+                        created_at_utc TEXT NOT NULL,
+                        updated_at_utc TEXT NOT NULL,
+                        PRIMARY KEY (run_id, order_id)
+                    );
+                    INSERT OR IGNORE INTO orders_v2
+                    SELECT order_id, run_id, kind, product_id, client_name, request_text,
+                           world_json, virtual_now, model_gateway_json,
+                           state, stage, note, release_json, response_json,
+                           created_at_utc, updated_at_utc
+                    FROM orders;
+                    DROP TABLE orders;
+                    ALTER TABLE orders_v2 RENAME TO orders;
+                    """
+                )
 
     def create_or_get_order(
         self, order: SubmitOrderInput, product_id: str
@@ -97,8 +132,8 @@ class FrontDoorStore:
         now = datetime.now(timezone.utc).isoformat()
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                "SELECT response_json FROM orders WHERE order_id = ?",
-                (order.order_id,),
+                "SELECT response_json FROM orders WHERE run_id = ? AND order_id = ?",
+                (order.run_id, order.order_id),
             ).fetchone()
             if row is not None:
                 return SubmitOrderOutput.model_validate_json(row["response_json"]), False
@@ -165,6 +200,8 @@ class FrontDoorStore:
         stage: str = "",
         note: str = "",
         release: str | dict[str, Any] | None = None,
+        *,
+        run_id: str | None = None,
     ) -> None:
         """Update persisted lifecycle status for an order."""
         now = datetime.now(timezone.utc).isoformat()
@@ -174,29 +211,54 @@ class FrontDoorStore:
         elif release is not None:
             release_str = str(release)
         with self._lock, self._connect() as conn:
-            conn.execute(
-                """
-                UPDATE orders
-                SET state = ?, stage = ?, note = ?,
-                    release_json = COALESCE(?, release_json),
-                    updated_at_utc = ?
-                WHERE order_id = ?
-                """,
-                (
-                    state,
-                    stage or state,
-                    note,
-                    release_str,
-                    now,
-                    order_id,
-                ),
-            )
+            if run_id is not None:
+                conn.execute(
+                    """
+                    UPDATE orders
+                    SET state = ?, stage = ?, note = ?,
+                        release_json = COALESCE(?, release_json),
+                        updated_at_utc = ?
+                    WHERE run_id = ? AND order_id = ?
+                    """,
+                    (
+                        state,
+                        stage or state,
+                        note,
+                        release_str,
+                        now,
+                        run_id,
+                        order_id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE orders
+                    SET state = ?, stage = ?, note = ?,
+                        release_json = COALESCE(?, release_json),
+                        updated_at_utc = ?
+                    WHERE rowid = (
+                        SELECT rowid FROM orders
+                        WHERE order_id = ?
+                        ORDER BY updated_at_utc DESC
+                        LIMIT 1
+                    )
+                    """,
+                    (
+                        state,
+                        stage or state,
+                        note,
+                        release_str,
+                        now,
+                        order_id,
+                    ),
+                )
 
     def get_order_status(self, order_id: str) -> OrderStatusOutput | None:
         """Fetch persisted status for order_id."""
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                "SELECT state, stage, note, release_json FROM orders WHERE order_id = ?",
+                "SELECT state, stage, note, release_json FROM orders WHERE order_id = ? ORDER BY updated_at_utc DESC LIMIT 1",
                 (order_id,),
             ).fetchone()
             if row is None:
@@ -223,7 +285,10 @@ class FrontDoorStore:
     def get_order_record(self, order_id: str) -> dict[str, Any] | None:
         """Return full stored order record."""
         with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT * FROM orders WHERE order_id = ?", (order_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM orders WHERE order_id = ? ORDER BY updated_at_utc DESC LIMIT 1",
+                (order_id,),
+            ).fetchone()
             return dict(row) if row is not None else None
 
     def get_run_id_for_product(self, product_id: str) -> str:

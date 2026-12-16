@@ -187,6 +187,23 @@ def test_submit_order_is_idempotent_and_runs_in_background(tmp_path: Path) -> No
         assert st["state"] in {"queued", "discovering", "building", "testing", "deploying", "live"}
         assert len(runner_calls) == 1
 
+        # Same order_id in a DIFFERENT run_id must start a fresh build rather than returning prior run's product_id
+        new_run_args = {**order_args, "run_id": "run-8"}
+        third = _signed_post(
+            client,
+            "/mcp",
+            {
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {"name": "submit_order", "arguments": new_run_args},
+            },
+        )
+        assert third.status_code == 200
+        out3 = third.json()["result"]["structuredContent"]
+        assert out3["product_id"] != out1["product_id"]
+        assert len(runner_calls) == 2
+
 
 def test_deliver_is_idempotent_and_logs_deliveries(tmp_path: Path) -> None:
     cfg = load_config(

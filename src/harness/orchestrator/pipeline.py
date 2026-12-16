@@ -142,7 +142,13 @@ class StagePipeline:
 
         # Stage 1: analyse (Discovery + Mold)
         if store:
-            store.update_order_status(order.order_id, "discovering", "analyse", "Interviewing client personas")
+            store.update_order_status(
+                order.order_id,
+                "discovering",
+                "analyse",
+                "Interviewing client personas",
+                run_id=order.run_id,
+            )
         t0 = time.perf_counter()
         print(f"[PIPELINE] analyse start order={order.order_id} product={product_id}", flush=True)
         analyse_route = self.router.route_for("analyse")
@@ -191,7 +197,13 @@ class StagePipeline:
 
         # Stage 2: plan
         if store:
-            store.update_order_status(order.order_id, "building", "plan", "Designing deterministic core")
+            store.update_order_status(
+                order.order_id,
+                "building",
+                "plan",
+                "Designing deterministic core",
+                run_id=order.run_id,
+            )
         t1 = time.perf_counter()
         plan_route = self.router.route_for("plan")
         generator = ProductAppGenerator(llm=llm)
@@ -238,6 +250,7 @@ class StagePipeline:
                     "building",
                     "implement",
                     f"Implementing {version} (attempt {attempt + 1})",
+                    run_id=order.run_id,
                 )
             t2 = time.perf_counter()
             impl_route = self.router.route_for("implement")
@@ -280,7 +293,11 @@ class StagePipeline:
 
             if store:
                 store.update_order_status(
-                    order.order_id, "testing", "evaluate", f"Running release gate for {version}"
+                    order.order_id,
+                    "testing",
+                    "evaluate",
+                    f"Running release gate for {version}",
+                    run_id=order.run_id,
                 )
             t3 = time.perf_counter()
             eval_route = self.router.route_for("evaluate")

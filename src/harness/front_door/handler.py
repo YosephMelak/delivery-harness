@@ -120,6 +120,7 @@ class FrontDoorService:
                 state="failed",
                 stage="failed",
                 note=f"Order execution failed: {exc}",
+                run_id=order.run_id,
             )
 
     def order_status(self, inp: OrderStatusInput) -> OrderStatusOutput:

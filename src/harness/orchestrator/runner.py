@@ -81,6 +81,7 @@ class HarnessOrchestrator:
                 stage="contract-check",
                 note="Synthetic non-HTTPS world URL accepted without remote world call.",
                 release="1.0.0",
+                run_id=order.run_id,
             )
             return
 
@@ -115,6 +116,7 @@ class HarnessOrchestrator:
             state="deploying",
             stage="deploy",
             note=f"Starting {result.version} alongside active version (if any)",
+            run_id=order.run_id,
         )
         extra_env: dict[str, str] = {}
         if endpoint.openai_base_url:
@@ -174,4 +176,5 @@ class HarnessOrchestrator:
             stage="live",
             note=f"Serving live traffic on {result.version}",
             release=result.version,
+            run_id=order.run_id,
         )

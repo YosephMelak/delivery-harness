@@ -50,7 +50,7 @@ class GatewayLLMClient:
         endpoint: ModelEndpointConfig,
         guardrails: RunGuardrails,
         *,
-        timeout_seconds: float = 45.0,
+        timeout_seconds: float = 75.0,
     ) -> None:
         self.endpoint = endpoint
         self.guardrails = guardrails
@@ -167,24 +167,25 @@ class GatewayLLMClient:
                             max_tokens=max_tokens,
                         )
                     raise
-                if res.status_code in (429, 502, 503, 504):
-                    wait_s = 2.0 * (2**attempt)
-                    raw_retry = res.headers.get("retry-after")
-                    if raw_retry:
-                        try:
-                            wait_s = float(raw_retry)
-                        except ValueError:
-                            pass
-                    else:
-                        m = re.search(r"try again in\s+([0-9.]+)s", res.text, re.IGNORECASE)
-                        if m:
-                            wait_s = float(m.group(1)) + 1.0
-                    # If daily/long quota exhausted (>90s) or retries spent, break immediately or try fallback
-                    if wait_s <= 90.0 and attempt < 2:
-                        clamped = min(max(wait_s, 1.0), 65.0)
-                        print(f"[LLM] HTTP {res.status_code} on {model}; sleeping {clamped:.1f}s (attempt {attempt + 1})", flush=True)
-                        await asyncio.sleep(clamped)
-                        continue
+                if res.status_code in (404, 429, 502, 503, 504):
+                    if res.status_code != 404:
+                        wait_s = 2.0 * (2**attempt)
+                        raw_retry = res.headers.get("retry-after")
+                        if raw_retry:
+                            try:
+                                wait_s = float(raw_retry)
+                            except ValueError:
+                                pass
+                        else:
+                            m = re.search(r"try again in\s+([0-9.]+)s", res.text, re.IGNORECASE)
+                            if m:
+                                wait_s = float(m.group(1)) + 1.0
+                        # If daily/long quota exhausted (>90s) or retries spent, break immediately or try fallback
+                        if wait_s <= 90.0 and attempt < 2:
+                            clamped = min(max(wait_s, 1.0), 65.0)
+                            print(f"[LLM] HTTP {res.status_code} on {model}; sleeping {clamped:.1f}s (attempt {attempt + 1})", flush=True)
+                            await asyncio.sleep(clamped)
+                            continue
                     import os
                     fb_url = os.environ.get("HARNESS_FALLBACK_OPENAI_BASE_URL", "").strip()
                     fb_key = os.environ.get("HARNESS_FALLBACK_API_KEY", "").strip()

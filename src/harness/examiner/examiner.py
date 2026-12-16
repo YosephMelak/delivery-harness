@@ -112,34 +112,37 @@ class HoldoutExaminer:
                 "human_review_recommended": False,
                 "rationale": "string",
             }
-            resp = await self.llm.complete(
-                system_prompt=system_prompt,
-                user_prompt=json.dumps(
-                    {
-                        "mold": compact_mold,
-                        "check_template": compact_check_template,
-                    }
-                ),
-                model=examiner_model,
-                json_mode=True,
-            )
-            usage = {
-                "prompt_tokens": resp.prompt_tokens,
-                "completion_tokens": resp.completion_tokens,
-                "cost_usd": resp.cost_usd,
-            }
-            data = parse_json_response(resp.text)
-            for item in data.get("checks", []):
-                try:
-                    chk = HoldoutCheck.model_validate(item)
-                except Exception:
-                    continue
-                if chk.is_money_moving and chk.repeat_trials < money_repeat_trials:
-                    chk = chk.model_copy(update={"repeat_trials": money_repeat_trials})
-                if chk.kind == "ticket.created" and chk.expected_statuses == ["deferred"]:
-                    chk = chk.model_copy(update={"expected_statuses": ["handled", "deferred"]})
-                if chk.rule_ids:
-                    checks.append(chk)
+            try:
+                resp = await self.llm.complete(
+                    system_prompt=system_prompt,
+                    user_prompt=json.dumps(
+                        {
+                            "mold": compact_mold,
+                            "check_template": compact_check_template,
+                        }
+                    ),
+                    model=examiner_model,
+                    json_mode=True,
+                )
+                usage = {
+                    "prompt_tokens": resp.prompt_tokens,
+                    "completion_tokens": resp.completion_tokens,
+                    "cost_usd": resp.cost_usd,
+                }
+                data = parse_json_response(resp.text)
+                for item in data.get("checks", []):
+                    try:
+                        chk = HoldoutCheck.model_validate(item)
+                    except Exception:
+                        continue
+                    if chk.is_money_moving and chk.repeat_trials < money_repeat_trials:
+                        chk = chk.model_copy(update={"repeat_trials": money_repeat_trials})
+                    if chk.kind == "ticket.created" and chk.expected_statuses == ["deferred"]:
+                        chk = chk.model_copy(update={"expected_statuses": ["handled", "deferred"]})
+                    if chk.rule_ids:
+                        checks.append(chk)
+            except Exception as exc:
+                print(f"[EXAMINER] LLM synthesis fallback triggered ({examiner_model}): {exc!r}", flush=True)
 
         checks = self._ensure_complete_rule_coverage(mold, checks, money_repeat_trials)
         checks = self._deduplicate_check_ids(checks)

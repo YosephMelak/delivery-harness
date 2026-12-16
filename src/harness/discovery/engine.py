@@ -233,7 +233,7 @@ class DiscoveryEngine:
                 "replies": "list",
                 "merged_into": "str|None",
             }
-        if "get_order" in name:
+        if "get_order" in name or name == "payments_get":
             return {
                 "order_id": "str",
                 "customer_email": "str",
@@ -250,8 +250,8 @@ class DiscoveryEngine:
                     }
                 ],
             }
-        if "find_orders" in name:
-            return {"orders": [{"order_id": "str"}]}
+        if "find_orders" in name or "search" in name:
+            return {"orders": [{"order_id": "str"}], "ticket_ids": "list"}
         if "customer_returns" in name:
             return {"count": "int", "returns": "list"}
         if "request_approval" in name:
@@ -539,7 +539,7 @@ class DiscoveryEngine:
                 "5) 'rules' MUST be a non-empty list capturing EVERY distinct policy rule and constraint (e.g. ALL of R1..R12 including Kits); NEVER drop rules. "
                 "6) 'delivery_kinds' MUST include every delivery/webhook event kind named in scenario_brief or transcript (e.g. ticket.created, approval.decided, refund.settled). "
                 "7) When previous_rules is provided (change order), preserve unchanged rules AND update/override any changed thresholds, windows, bonuses, or guardrails.approval_limit. "
-                "8) IMPORTANT: Do NOT apply conditional/future mode overrides mentioned in Q&A (such as 'in holiday mode') to guardrails.approval_limit or active rule thresholds unless previous_rules is provided (a change order) or request_text explicitly activates that mode; for initial baseline builds, use the standard non-holiday baseline policy threshold (e.g. R10 25000 cents / $250)."
+                "8) IMPORTANT: Set `guardrails.approval_limit` to `null` unless the request, policy_docs, or transcript explicitly specifies an approval threshold! When a threshold is stated, do NOT apply conditional/future mode overrides mentioned in Q&A (such as 'in holiday mode') to guardrails.approval_limit or active rule thresholds unless previous_rules is provided (a change order) or request_text explicitly activates that mode."
             )
             compact_tools = self._compact_tools_for_prompt(scenario_tools)
             compact_schema_hint = {

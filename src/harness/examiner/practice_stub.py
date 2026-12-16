@@ -94,7 +94,7 @@ def create_practice_stub_app(mold: Mold) -> tuple[FastAPI, dict[str, Any]]:
                     "customer_email": "holdout@example.com",
                     "status": "open",
                 }
-            elif "get_order" in low:
+            elif "get_order" in low or low == "payments_get":
                 oid = str(args.get("order_id") or "ord-holdout")
                 uses_cents = any(
                     "cent" in (s.description + str(s.input_schema)).lower()
@@ -123,7 +123,7 @@ def create_practice_stub_app(mold: Mold) -> tuple[FastAPI, dict[str, Any]]:
                         }
                     ],
                 }
-            elif "find_orders" in low:
+            elif "find_orders" in low or "search" in low:
                 res = {"orders": [{"order_id": "ord-holdout"}]}
             elif "customer_returns" in low:
                 res = {"count": 0}

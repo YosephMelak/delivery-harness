@@ -97,14 +97,14 @@ class DiscoveryEngine:
 
         # Second wave: probe gaps, boundaries, rule precedence, duplicates, error handling
         remaining = MAX_QUESTIONS_PER_ORDER - world.questions_asked
-        if remaining > 0 and personas:
+        if remaining > 0 and personas and not is_change:
             followups = await self._plan_followup_questions(
                 request_text=request_text,
                 personas=personas,
                 scenario_tools=scenario_tools,
                 policy_docs=policy_docs,
                 world=world,
-                max_questions=min(remaining, 6 if is_change else 8),
+                max_questions=min(remaining, 8),
                 previous_mold=previous_mold,
                 model=model,
             )

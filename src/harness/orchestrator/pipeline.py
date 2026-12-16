@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -127,10 +128,11 @@ class StagePipeline:
         await world.view(token_mode="factory")
 
         repo_dir = self.config.workdir / "products" / product_id
-        repo_url = self.git_manager.init_product_repo(repo_dir, product_id)
+        repo_url = await asyncio.to_thread(self.git_manager.init_product_repo, repo_dir, product_id)
         version, previous_mold = self._resolve_next_version(repo_dir, order.kind)
 
-        issue = self.git_manager.create_issue(
+        issue = await asyncio.to_thread(
+            self.git_manager.create_issue,
             repo_dir=repo_dir,
             product_id=product_id,
             title=f"{order.kind}: {product_id} {version}",
@@ -167,7 +169,8 @@ class StagePipeline:
         )
         print(f"[PIPELINE] analyse done ({time.perf_counter() - t0:.1f}s) rules={len(mold.rules)}", flush=True)
         write_mold_files(mold, repo_dir)
-        analyse_commit = self.git_manager.commit_changes(
+        analyse_commit = await asyncio.to_thread(
+            self.git_manager.commit_changes,
             repo_dir,
             f"feat(mold): synthesize {version} mold",
             issue.number,
@@ -211,7 +214,8 @@ class StagePipeline:
             mold=mold, repo_dir=repo_dir, model=plan_route.model
         )
         plan_text = plan_path.read_text(encoding="utf-8")
-        plan_commit = self.git_manager.commit_changes(
+        plan_commit = await asyncio.to_thread(
+            self.git_manager.commit_changes,
             repo_dir,
             f"docs(plan): design {version} deterministic core",
             issue.number,
@@ -263,7 +267,8 @@ class StagePipeline:
                 repair_feedback=repair_feedback,
             )
             print(f"[PIPELINE] implement done ({time.perf_counter() - t2:.1f}s)", flush=True)
-            final_commit = self.git_manager.commit_changes(
+            final_commit = await asyncio.to_thread(
+                self.git_manager.commit_changes,
                 repo_dir,
                 f"feat(app): implement {version} (attempt {attempt + 1})",
                 issue.number,
@@ -332,7 +337,7 @@ class StagePipeline:
             )
 
         if self.push_remote:
-            self.git_manager.push_branch(repo_dir)
+            await asyncio.to_thread(self.git_manager.push_branch, repo_dir)
 
         self.ledger.record_release(
             product=product_id,

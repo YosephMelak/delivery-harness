@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import os
@@ -226,31 +227,33 @@ class HoldoutGate:
             # Practice world may not implement reset in offline unit mocks
             pass
 
-        with run_practice_stub(mold) as (stub_url, _stub_state):
-            exec_results = _execute_checks_against_dir(
-                repo_dir,
-                checks,
-                world_mcp_url=stub_url,
-                world_token=world.factory_token,
-            )
+        def _run_local_gate_sync() -> tuple[list[CheckExecutionResult], list[Any]]:
+            with run_practice_stub(mold) as (stub_url, _stub_state):
+                ex_res = _execute_checks_against_dir(
+                    repo_dir,
+                    checks,
+                    world_mcp_url=stub_url,
+                    world_token=world.factory_token,
+                )
+                muts = run_mutation_suite(
+                    repo_dir=repo_dir,
+                    checks_dir=self.checks_dir,
+                    product_id=mold.product_id,
+                    version=mold.version,
+                    checks=checks,
+                    suite_runner=lambda mdir, chks: [
+                        (r.check_id, r.passed)
+                        for r in _execute_checks_against_dir(
+                            mdir,
+                            chks,
+                            world_mcp_url=stub_url,
+                            world_token=world.factory_token,
+                        )
+                    ],
+                )
+            return ex_res, muts
 
-            # Mutation testing to validate check suite quality against the same practice stub
-            mutations = run_mutation_suite(
-                repo_dir=repo_dir,
-                checks_dir=self.checks_dir,
-                product_id=mold.product_id,
-                version=mold.version,
-                checks=checks,
-                suite_runner=lambda mdir, chks: [
-                    (r.check_id, r.passed)
-                    for r in _execute_checks_against_dir(
-                        mdir,
-                        chks,
-                        world_mcp_url=stub_url,
-                        world_token=world.factory_token,
-                    )
-                ],
-            )
+        exec_results, mutations = await asyncio.to_thread(_run_local_gate_sync)
 
         # Leave practice world clean after candidate + mutation checks
         try:

@@ -1025,7 +1025,7 @@ class ProductAppGenerator:
                     if uses_cents:
                         line_obj["paid_cents"] = paid
                         line_obj["refunded_cents"] = 0
-                    out = {
+                    out: dict[str, Any] = {
                         **base_shape,
                         "order_id": oid,
                         "customer_email": "cust@example.com",
@@ -1035,8 +1035,16 @@ class ProductAppGenerator:
                         "delivery_date": deliv_date,
                         "delivered_at": deliv_date,
                         "shipping_fee": shipping,
-                        "lines": [line_obj],
                     }
+                    if low == "payments_get":
+                        out["paid"] = paid
+                        out["refunded"] = 0 if uses_cents else 0.0
+                        out["remaining"] = paid
+                        out["paid_cents"] = paid
+                        out["refunded_cents"] = 0
+                        out["remaining_cents"] = paid
+                    else:
+                        out["lines"] = [line_obj]
                     if uses_cents:
                         out["paid_cents"] = paid
                         out["refunded_cents"] = 0
@@ -1140,6 +1148,8 @@ class ProductAppGenerator:
                 _run_case("s1", "ticket.created", {"ticket_id": "t-1", "order_id": "ord-1"}, stub)
                 if has_get_order and not any(c[0] == "payments_get" or "get_order" in c[0] for c in stub.calls):
                     return "policy.py did not call payments_get/get_order on ticket.created t-1 (no stub shortcuts allowed)"
+                if has_money_tool and not any("refund" in c[0] or "credit" in c[0] or "replacement" in c[0] for c in stub.calls):
+                    return "policy.py did not execute refund/credit/replacement on valid ticket t-1 (check paid/remaining extraction!)"
                 _run_case("s2", "ticket.created", {"ticket_id": "t-2", "order_id": ""}, stub)
                 out_high = _run_case("s-high", "ticket.created", {"ticket_id": "t-high", "order_id": "ord-high"}, stub)
                 if has_req_approval and has_approval_rule:

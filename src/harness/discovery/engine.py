@@ -233,7 +233,19 @@ class DiscoveryEngine:
                 "replies": "list",
                 "merged_into": "str|None",
             }
-        if "get_order" in name or name == "payments_get":
+        if name == "payments_get":
+            return {
+                "order_id": "str",
+                "paid": "int",
+                "refunded": "int",
+                "remaining": "int",
+                "customer_email": "str",
+                "gift": "bool",
+                "open_dispute": "bool",
+                "delivery_date": "str",
+                "shipping_fee": "number",
+            }
+        if "get_order" in name:
             return {
                 "order_id": "str",
                 "customer_email": "str",

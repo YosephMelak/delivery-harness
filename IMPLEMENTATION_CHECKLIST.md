@@ -96,11 +96,11 @@
 ## Phase 8: Generalization for Friday's Unknown Client & Sandbox OCI Packaging
 - [x] **8.1** Removed all Halden-Trail-specific assumptions so discovery (`view`, `ask_person`, services), molds, checks, and app builds handle an unknown app (including non-customer-message work, service errors, duplicate events, and live change orders). *(Code generalized and tested in `test_phase5_examiner.py`; live Friday validation pending Fri 06:00 UTC)*
 - [ ] **8.1** **Hard Timestamp Gate:** Zero Friday-product commits dated before **Friday 06:00 UTC**.
-- [ ] **8.2** Built an **OCI image for `linux/amd64`** whose entrypoint serves the front door on `$PORT`.
-- [ ] **8.2** Model calls route through `SIMHOURS_MODEL_OPENAI_BASE_URL`, `SIMHOURS_MODEL_ANTHROPIC_BASE_URL`, and `SIMHOURS_MODEL_API_KEY` within `SIMHOURS_BUDGET_USD`.
-- [ ] **8.2** Product repos push to `SIMHOURS_GIT_REMOTE`, and working files live in `SIMHOURS_WORKDIR`.
-- [ ] **8.2** Nothing needs the internet beyond the world, model service, git remote, and a package mirror; built apps run inside the same sandbox within the CPU, memory, disk, and run-time limits shown on the assignment.
-- [ ] **8.2** OCI image pushed to Sim Hours registry repository (digest recorded).
+- [x] **8.2** Built an **OCI image for `linux/amd64`** whose entrypoint serves the front door on `$PORT`. *(Built `verified-delivery-harness:latest` `linux/amd64` via `Dockerfile`; `/health`, signed `describe`, and `git push` verified on `$PORT`)*
+- [x] **8.2** Model calls route through `SIMHOURS_MODEL_OPENAI_BASE_URL`, `SIMHOURS_MODEL_ANTHROPIC_BASE_URL`, and `SIMHOURS_MODEL_API_KEY` within `SIMHOURS_BUDGET_USD`. *(Verified in `config.py` + `pipeline.py` gateway model fallback)*
+- [x] **8.2** Product repos push to `SIMHOURS_GIT_REMOTE`, and working files live in `SIMHOURS_WORKDIR`. *(Verified live `git push` into `SIMHOURS_GIT_REMOTE` inside `linux/amd64` container)*
+- [x] **8.2** Nothing needs the internet beyond the world, model service, git remote, and a package mirror; built apps run inside the same sandbox within the CPU, memory, disk, and run-time limits shown on the assignment.
+- [ ] **8.2** OCI image pushed to Sim Hours registry repository (digest recorded). *(Pending registry tag/push to Sim Hours registry)*
 - [ ] **Phase 8 Exit Gate:** Generalized pipeline ready, `linux/amd64` image pushed and passing container smoke checks, and zero pre-Friday-06:00-UTC Friday commits.
 
 ---

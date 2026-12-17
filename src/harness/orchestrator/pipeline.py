@@ -116,6 +116,12 @@ class StagePipeline:
         guardrails.check_kill_switch()
 
         llm = self._build_llm(order, guardrails)
+        endpoint = self.config.resolve_model_gateway(order.model_gateway)
+
+        def _concrete_model(route_model: str) -> str:
+            if route_model in {"default-reasoning", "default-fast"}:
+                return endpoint.default_model
+            return route_model
         world = WorldMCPClient(
             mcp_url=order.world.mcp_url,
             factory_token=order.world.factory_token,
@@ -156,6 +162,7 @@ class StagePipeline:
         t0 = time.perf_counter()
         print(f"[PIPELINE] analyse start order={order.order_id} product={product_id}", flush=True)
         analyse_route = self.router.route_for("analyse")
+        analyse_model = _concrete_model(analyse_route.model)
         discovery = DiscoveryEngine(llm=llm)
         mold = await discovery.discover_and_build_mold(
             world=world,
@@ -167,7 +174,7 @@ class StagePipeline:
             request_text=order.request_text,
             virtual_now=order.virtual_now,
             previous_mold=previous_mold,
-            model=analyse_route.model,
+            model=analyse_model,
         )
         print(f"[PIPELINE] analyse done ({time.perf_counter() - t0:.1f}s) rules={len(mold.rules)}", flush=True)
         write_mold_files(mold, repo_dir)
@@ -188,7 +195,7 @@ class StagePipeline:
                 version=version,
                 stage="analyse",
                 harness=analyse_route.harness,
-                model=analyse_route.model,
+                model=analyse_model,
                 prompt_tokens=discovery.last_usage["prompt_tokens"],
                 completion_tokens=discovery.last_usage["completion_tokens"],
                 cost=discovery.last_usage["cost_usd"],
@@ -211,9 +218,10 @@ class StagePipeline:
             )
         t1 = time.perf_counter()
         plan_route = self.router.route_for("plan")
+        plan_model = _concrete_model(plan_route.model)
         generator = ProductAppGenerator(llm=llm)
         plan_path, plan_usage = await generator.generate_plan(
-            mold=mold, repo_dir=repo_dir, model=plan_route.model
+            mold=mold, repo_dir=repo_dir, model=plan_model
         )
         plan_text = plan_path.read_text(encoding="utf-8")
         plan_commit = await asyncio.to_thread(
@@ -233,7 +241,7 @@ class StagePipeline:
                 version=version,
                 stage="plan",
                 harness=plan_route.harness,
-                model=plan_route.model,
+                model=plan_model,
                 prompt_tokens=plan_usage["prompt_tokens"],
                 completion_tokens=plan_usage["completion_tokens"],
                 cost=plan_usage["cost_usd"],
@@ -260,13 +268,14 @@ class StagePipeline:
                 )
             t2 = time.perf_counter()
             impl_route = self.router.route_for("implement")
-            print(f"[PIPELINE] implement start attempt={attempt + 1} model={impl_route.model}", flush=True)
+            impl_model = _concrete_model(impl_route.model)
+            print(f"[PIPELINE] implement start attempt={attempt + 1} model={impl_model}", flush=True)
             try:
                 impl_usage = await generator.generate_implementation(
                     mold=mold,
                     plan_text=plan_text,
                     repo_dir=repo_dir,
-                    model=impl_route.model,
+                    model=impl_model,
                     repair_feedback=repair_feedback,
                 )
             except Exception:
@@ -278,7 +287,7 @@ class StagePipeline:
                         version=version,
                         stage="implement",
                         harness=impl_route.harness,
-                        model=impl_route.model,
+                        model=impl_model,
                         prompt_tokens=0,
                         completion_tokens=0,
                         cost=0.0,
@@ -308,7 +317,7 @@ class StagePipeline:
                     version=version,
                     stage="implement",
                     harness=impl_route.harness,
-                    model=impl_route.model,
+                    model=impl_model,
                     prompt_tokens=impl_usage["prompt_tokens"],
                     completion_tokens=impl_usage["completion_tokens"],
                     cost=impl_usage["cost_usd"],
@@ -330,8 +339,9 @@ class StagePipeline:
                 )
             t3 = time.perf_counter()
             eval_route = self.router.route_for("evaluate")
-            print(f"[PIPELINE] gate start model={eval_route.model}", flush=True)
-            verdict = await self.gate_evaluator(repo_dir, mold, world, eval_route.model)
+            eval_model = _concrete_model(eval_route.model)
+            print(f"[PIPELINE] gate start model={eval_model}", flush=True)
+            verdict = await self.gate_evaluator(repo_dir, mold, world, eval_model)
             print(f"[PIPELINE] gate done passed={verdict.passed} ({time.perf_counter() - t3:.1f}s): {verdict.summary}", flush=True)
             self.ledger.append_stage(
                 StageLedgerEntry.create(
@@ -341,7 +351,7 @@ class StagePipeline:
                     version=version,
                     stage="evaluate",
                     harness=eval_route.harness,
-                    model=eval_route.model,
+                    model=eval_model,
                     prompt_tokens=verdict.prompt_tokens,
                     completion_tokens=verdict.completion_tokens,
                     cost=verdict.cost_usd,

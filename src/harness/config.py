@@ -101,12 +101,18 @@ class HarnessConfig:
                 if raw_budget is not None
                 else self.model_config.budget_usd
             )
+            raw_models = order_gateway.get("models")
+            gateway_default = (
+                order_gateway.get("default_model")
+                or order_gateway.get("model")
+                or (raw_models[0] if isinstance(raw_models, list) and raw_models else None)
+            )
             return ModelEndpointConfig(
                 openai_base_url=openai_url,
                 anthropic_base_url=anthropic_url,
                 api_key=api_key,
                 budget_usd=budget_usd,
-                default_model=self.model_config.default_model,
+                default_model=str(gateway_default or self.model_config.default_model),
             )
         return self.model_config
 
@@ -158,7 +164,12 @@ def load_config(env: dict[str, str] | None = None) -> HarnessConfig:
     workdir.mkdir(parents=True, exist_ok=True)
 
     checks_raw = source.get("HARNESS_CHECKS_DIR")
-    checks_dir = Path(checks_raw) if checks_raw else (repo_root.parent / "checks-repo")
+    if checks_raw:
+        checks_dir = Path(checks_raw)
+    elif repo_root.parent == Path("/"):
+        checks_dir = workdir / "_checks_vault"
+    else:
+        checks_dir = repo_root.parent / "checks-repo"
 
     raw_budget = source.get("SIMHOURS_BUDGET_USD") or source.get("HARNESS_BUDGET_USD")
     budget_usd = float(raw_budget) if raw_budget is not None else 5.0
@@ -234,6 +245,10 @@ def load_config(env: dict[str, str] | None = None) -> HarnessConfig:
             anthropic_base_url=anthropic_url,
             api_key=api_key,
             budget_usd=budget_usd,
-            default_model=source.get("HARNESS_DEFAULT_MODEL", "default-reasoning"),
+            default_model=(
+                source.get("SIMHOURS_MODEL_DEFAULT")
+                or source.get("HARNESS_DEFAULT_MODEL")
+                or "gpt-4o-mini"
+            ),
         ),
     )

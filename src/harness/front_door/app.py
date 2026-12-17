@@ -88,10 +88,28 @@ def create_app(
     """Construct the FastAPI MCP Front Door application."""
     cfg = config or load_config()
     repo_root = Path(__file__).resolve().parents[3]
-    resolved_deliveries = deliveries_dir or (repo_root / "deliveries")
-    resolved_ledger = ledger_dir or (repo_root / "ledger")
-    resolved_conversations = conversations_dir or (repo_root / "conversations")
-    resolved_releases = releases_md_path or (repo_root / "RELEASES.md")
+    logs_in_workdir = os.environ.get("HARNESS_LOGS_IN_WORKDIR", "").strip().lower() in {"1", "true", "yes"}
+    base_log_root = cfg.workdir if (logs_in_workdir or not os.access(repo_root, os.W_OK)) else repo_root
+    resolved_deliveries = deliveries_dir or (
+        Path(os.environ["HARNESS_DELIVERIES_DIR"])
+        if os.environ.get("HARNESS_DELIVERIES_DIR")
+        else (base_log_root / "deliveries")
+    )
+    resolved_ledger = ledger_dir or (
+        Path(os.environ["HARNESS_LEDGER_DIR"])
+        if os.environ.get("HARNESS_LEDGER_DIR")
+        else (base_log_root / "ledger")
+    )
+    resolved_conversations = conversations_dir or (
+        Path(os.environ["HARNESS_CONVERSATIONS_DIR"])
+        if os.environ.get("HARNESS_CONVERSATIONS_DIR")
+        else (base_log_root / "conversations")
+    )
+    resolved_releases = releases_md_path or (
+        Path(os.environ["HARNESS_RELEASES_PATH"])
+        if os.environ.get("HARNESS_RELEASES_PATH")
+        else (base_log_root / "RELEASES.md")
+    )
 
     store = FrontDoorStore(
         db_path=cfg.workdir / "front_door.db",

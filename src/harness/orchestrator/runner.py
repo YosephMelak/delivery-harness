@@ -134,6 +134,7 @@ class HarnessOrchestrator:
             repo_dir=result.repo_dir,
             world_mcp_url=order.world.mcp_url,
             app_token=order.world.app_token,
+            delivery_deadline_seconds=result.delivery_deadline_seconds,
             extra_env=extra_env,
         )
 

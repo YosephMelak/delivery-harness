@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -44,8 +45,18 @@ class PlannedQuestion:
 class DiscoveryEngine:
     """Interviews client personas via WorldMCPClient and turns answers into a Mold."""
 
-    def __init__(self, llm: LLMClient | None = None) -> None:
+    def __init__(
+        self,
+        llm: LLMClient | None = None,
+        *,
+        discovery_time_budget_seconds: float | None = None,
+    ) -> None:
         self.llm = llm
+        self.discovery_time_budget_seconds = (
+            float(discovery_time_budget_seconds)
+            if discovery_time_budget_seconds is not None
+            else float(os.environ.get("HARNESS_DISCOVERY_TIME_BUDGET_SECONDS", "240.0"))
+        )
         self.last_usage: dict[str, Any] = {
             "prompt_tokens": 0,
             "completion_tokens": 0,
@@ -76,6 +87,7 @@ class DiscoveryEngine:
     ) -> Mold:
         """Run view + tools/list + policy_read + ask_person waves and return a validated Mold."""
         self._reset_usage()
+        discovery_deadline = time.monotonic() + max(5.0, self.discovery_time_budget_seconds)
         world_view = await world.view(token_mode="factory")
         all_tools = await world.list_tools(token_mode="factory")
         scenario_tools = [
@@ -87,7 +99,7 @@ class DiscoveryEngine:
         is_change = previous_mold is not None
         if is_change:
             planned = self._deterministic_initial_questions(personas, is_change=True)
-            await self._ask_batch(world, planned)
+            await self._ask_batch(world, planned, deadline=discovery_deadline)
         else:
             suggested = [
                 PlannedQuestion(persona_id=p["id"], question=str(sq).strip())
@@ -103,11 +115,11 @@ class DiscoveryEngine:
                 previous_mold=previous_mold,
                 model=model,
             )
-            await self._ask_batch(world, suggested + planned)
+            await self._ask_batch(world, suggested + planned, deadline=discovery_deadline)
 
             # Wave 2: probe gaps, deflected topics, boundaries, rule precedence, duplicates, error handling
             remaining = MAX_QUESTIONS_PER_ORDER - world.questions_asked
-            if remaining > 0 and personas:
+            if remaining > 0 and personas and time.monotonic() < discovery_deadline:
                 pre_w2 = world.questions_asked
                 followups = await self._plan_followup_questions(
                     request_text=request_text,
@@ -119,12 +131,17 @@ class DiscoveryEngine:
                     previous_mold=previous_mold,
                     model=model,
                 )
-                await self._ask_batch(world, followups)
+                await self._ask_batch(world, followups, deadline=discovery_deadline)
                 asked_w2 = world.questions_asked - pre_w2
 
                 # Wave 3: final targeted pass if Wave 2 uncovered substantial new/deflected threads
                 remaining_w3 = MAX_QUESTIONS_PER_ORDER - world.questions_asked
-                if asked_w2 >= 3 and remaining_w3 > 0 and world.questions_asked < 48:
+                if (
+                    asked_w2 >= 3
+                    and remaining_w3 > 0
+                    and world.questions_asked < 48
+                    and time.monotonic() < discovery_deadline
+                ):
                     followups_w3 = await self._plan_followup_questions(
                         request_text=request_text,
                         personas=personas,
@@ -135,7 +152,7 @@ class DiscoveryEngine:
                         previous_mold=previous_mold,
                         model=model,
                     )
-                    await self._ask_batch(world, followups_w3)
+                    await self._ask_batch(world, followups_w3, deadline=discovery_deadline)
 
         mold = await self._synthesize_mold(
             product_id=product_id,
@@ -164,6 +181,44 @@ class DiscoveryEngine:
         ):
             return world_view["data"]
         return world_view
+
+    @classmethod
+    def _extract_delivery_deadline(
+        cls, world_view: dict[str, Any], previous_mold: Mold | None = None
+    ) -> float | None:
+        inner = cls._unwrap_view_data(world_view)
+        scenario = inner.get("scenario") if isinstance(inner.get("scenario"), dict) else {}
+        candidates = [inner, scenario, world_view]
+        keys = (
+            "delivery_deadline_seconds",
+            "deliver_deadline_seconds",
+            "deadline_seconds",
+            "deliver_timeout_seconds",
+            "delivery_timeout_seconds",
+            "timeout_seconds",
+        )
+        for src in candidates:
+            if not isinstance(src, dict):
+                continue
+            for key in keys:
+                raw = src.get(key)
+                if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+                    return float(raw)
+        brief = str(scenario.get("instruction_md") or inner.get("instruction_md") or "")
+        match = re.search(
+            r"(?:deliver(?:y)?|response)\b[^.\n]{0,32}?\b(?:deadline|timeout|within)\D{0,20}(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds)\b",
+            brief,
+            flags=re.IGNORECASE,
+        ) or re.search(
+            r"\b(?:deadline|timeout)\D{0,20}(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds)\b",
+            brief,
+            flags=re.IGNORECASE,
+        )
+        if match:
+            val = float(match.group(1))
+            if val > 0:
+                return val
+        return previous_mold.delivery_deadline_seconds if previous_mold else None
 
     async def _fetch_policy_docs(
         self, world: WorldMCPClient, scenario_tools: list[dict[str, Any]]
@@ -343,9 +398,15 @@ class DiscoveryEngine:
         return compact
 
     async def _ask_batch(
-        self, world: WorldMCPClient, questions: list[PlannedQuestion]
+        self,
+        world: WorldMCPClient,
+        questions: list[PlannedQuestion],
+        *,
+        deadline: float | None = None,
     ) -> None:
         budget = max(0, MAX_QUESTIONS_PER_ORDER - world.questions_asked)
+        if budget <= 0 or (deadline is not None and time.monotonic() >= deadline):
+            return
         seen_questions: set[tuple[str, str]] = {
             (t.persona_id, t.question.strip().lower()) for t in world.turns
         }
@@ -369,6 +430,8 @@ class DiscoveryEngine:
         async def _ask_one(item: PlannedQuestion) -> None:
             async with sem:
                 if world.questions_asked >= MAX_QUESTIONS_PER_ORDER:
+                    return
+                if deadline is not None and time.monotonic() >= deadline:
                     return
                 try:
                     await world.ask_person(item.persona_id, item.question)
@@ -691,6 +754,9 @@ class DiscoveryEngine:
                 data["run_id"] = run_id
                 data["client_name"] = client_name
                 data["created_at_virtual_now"] = virtual_now
+                data["delivery_deadline_seconds"] = self._extract_delivery_deadline(
+                    world_view, previous_mold=previous_mold
+                )
                 data["reply_style"] = str(data.get("reply_style") or "")
                 if not str(data.get("overview", "")).strip():
                     data["overview"] = request_text
@@ -757,6 +823,9 @@ class DiscoveryEngine:
             except Exception as exc:
                 print(f"[DISCOVERY] _synthesize_mold fallback triggered: {exc!r}", flush=True)
 
+        delivery_deadline = self._extract_delivery_deadline(
+            world_view, previous_mold=previous_mold
+        )
         return self._deterministic_fallback_mold(
             product_id=product_id,
             version=version,
@@ -769,6 +838,7 @@ class DiscoveryEngine:
             policy_docs=policy_docs,
             world=world,
             previous_mold=previous_mold,
+            delivery_deadline_seconds=delivery_deadline,
         )
 
     def _deterministic_fallback_mold(
@@ -785,6 +855,7 @@ class DiscoveryEngine:
         world: WorldMCPClient,
         previous_mold: Mold | None,
         policy_docs: list[dict[str, Any]] | None = None,
+        delivery_deadline_seconds: float | None = None,
     ) -> Mold:
         services = [
             ServiceSpec(
@@ -883,6 +954,7 @@ class DiscoveryEngine:
             run_id=run_id,
             client_name=client_name,
             created_at_virtual_now=virtual_now,
+            delivery_deadline_seconds=delivery_deadline_seconds,
             overview=request_text,
             success_metrics=previous_mold.success_metrics
             if previous_mold

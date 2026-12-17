@@ -6,7 +6,9 @@ import asyncio
 import json
 import time
 from pathlib import Path
+from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from harness.config import load_config
@@ -544,3 +546,171 @@ def test_relay_webhook_resolves_missing_product_id_and_strips_channel_hash(tmp_p
     )
     assert res["ok"] is True
     assert sent_args[0]["channel"] == "refund-approvals"
+
+
+@pytest.mark.anyio
+async def test_relay_survives_connect_timeout_on_ack_and_reply(tmp_path: Path) -> None:
+    import httpx
+
+    cfg = load_config({"SIMHOURS_WORKDIR": str(tmp_path)})
+    app = create_app(cfg, deliveries_dir=tmp_path / "deliveries", allow_unauth_local=True)
+    worker = SimHoursRelayWorker(service=app.state.service, relay_key="swrelay.v1.test")
+
+    ack_calls = 0
+    reply_calls = 0
+    replied_outputs: list[dict[str, Any]] = []
+
+    async def fake_relay_call(
+        tool_name: str, arguments: dict[str, Any], *, wall_timeout: float | None = None
+    ) -> Any:
+        nonlocal ack_calls, reply_calls
+        if tool_name == "endpoint_inbox_ack":
+            ack_calls += 1
+            if ack_calls == 1:
+                raise httpx.ConnectTimeout("simulated ack connect timeout")
+            return {"ok": True}
+        if tool_name == "endpoint_reply":
+            reply_calls += 1
+            if reply_calls <= 2:
+                raise httpx.ConnectTimeout("simulated reply connect timeout")
+            replied_outputs.append(arguments["output"])
+            return {"status": "accepted"}
+        return {}
+
+    worker._relay_call = fake_relay_call  # type: ignore[method-assign]
+
+    msg = {
+        "kind": "call",
+        "message_id": "msg-timeout-1",
+        "tool": "describe",
+        "args": {},
+    }
+    ack_task = asyncio.create_task(worker._ack_message("msg-timeout-1"))
+    await worker._handle_and_reply("msg-timeout-1", msg, ack_task=ack_task)
+
+    assert ack_calls == 2
+    assert reply_calls == 3
+    assert len(replied_outputs) == 1
+    assert replied_outputs[0]["contract_version"] == "1"
+
+
+def test_front_door_persists_orders_and_cached_deliveries_across_restart(tmp_path: Path) -> None:
+    cfg = load_config({"SIMHOURS_WORKDIR": str(tmp_path), "SIMHOURS_REGISTRATION_SECRET": SECRET})
+    calls_before_restart: list[str] = []
+
+    async def router_v1(inp: DeliverInput) -> DeliverOutput:
+        calls_before_restart.append(inp.request_id)
+        return DeliverOutput(
+            request_id=inp.request_id,
+            status="handled",
+            served_by_version="v1",
+            summary="Processed before restart",
+        )
+
+    app1 = create_app(
+        cfg,
+        delivery_router=router_v1,
+        deliveries_dir=tmp_path / "deliveries",
+        allow_unauth_local=False,
+    )
+    c1 = TestClient(app1)
+    _signed_post(
+        c1,
+        "/mcp",
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "submit_order",
+                "arguments": {
+                    "order_id": "ord-rst-1",
+                    "run_id": "run-rst-1",
+                    "kind": "new_product",
+                    "product_id": "prod-rst-1",
+                    "client_name": "Restart Shop",
+                    "request_text": "Handle requests",
+                    "world": {"mcp_url": "https://world.example/mcp", "factory_token": "ft", "app_token": "at"},
+                    "virtual_now": "2026-12-16T10:00:00Z",
+                },
+            },
+        },
+    )
+    d1 = _signed_post(
+        c1,
+        "/mcp",
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "deliver",
+                "arguments": {
+                    "product_id": "prod-rst-1",
+                    "request_id": "req-rst-1",
+                    "kind": "ticket.created",
+                    "virtual_now": "2026-12-16T10:01:00Z",
+                    "payload": {"ticket_id": "t-1"},
+                },
+            },
+        },
+    )
+    assert d1.status_code == 200
+    assert d1.json()["result"]["structuredContent"]["status"] == "handled"
+    assert calls_before_restart == ["req-rst-1"]
+
+    # Simulate Front Door process restart pointing to same SQLite front_door.db
+    calls_after_restart: list[str] = []
+
+    async def router_v2(inp: DeliverInput) -> DeliverOutput:
+        calls_after_restart.append(inp.request_id)
+        return DeliverOutput(
+            request_id=inp.request_id,
+            status="rejected",
+            served_by_version="v1",
+            summary="Should not run for cached request_id",
+        )
+
+    app2 = create_app(
+        cfg,
+        delivery_router=router_v2,
+        deliveries_dir=tmp_path / "deliveries",
+        allow_unauth_local=False,
+    )
+    c2 = TestClient(app2)
+
+    st = _signed_post(
+        c2,
+        "/mcp",
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "order_status", "arguments": {"order_id": "ord-rst-1"}},
+        },
+    )
+    assert st.status_code == 200
+    assert st.json()["result"]["structuredContent"]["state"] in {"queued", "live"}
+
+    d2 = _signed_post(
+        c2,
+        "/mcp",
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "deliver",
+                "arguments": {
+                    "product_id": "prod-rst-1",
+                    "request_id": "req-rst-1",
+                    "kind": "ticket.created",
+                    "virtual_now": "2026-12-16T10:01:00Z",
+                    "payload": {"ticket_id": "t-1"},
+                },
+            },
+        },
+    )
+    assert d2.status_code == 200
+    assert d2.json()["result"]["structuredContent"]["summary"] == "Processed before restart"
+    assert calls_after_restart == []

@@ -341,13 +341,17 @@ class WorldToolClient:
         token: str,
         state_db: AppStateDB,
         *,
-        max_retries: int = 4,
+        max_retries: int = 2,
+        timeout_seconds: float = 6.0,
+        retry_budget_seconds: float = 18.0,
         idempotent_tools: set[str] | None = None,
     ) -> None:
         self.mcp_url = mcp_url
         self.token = token
         self.state_db = state_db
-        self.max_retries = max_retries
+        self.max_retries = max(0, max_retries)
+        self.timeout_seconds = max(0.5, float(timeout_seconds))
+        self.retry_budget_seconds = max(1.0, float(retry_budget_seconds))
         self.idempotent_tools = idempotent_tools
         self._session_id: str | None = None
         self._initialized: bool = False
@@ -357,7 +361,7 @@ class WorldToolClient:
     def _get_client(self, trust_env: bool) -> httpx.Client:
         cli = getattr(self._local, "client", None)
         if cli is None or cli.is_closed:
-            kwargs: dict[str, Any] = {"timeout": 10.0, "trust_env": trust_env}
+            kwargs: dict[str, Any] = {"timeout": self.timeout_seconds, "trust_env": trust_env}
             if self.mcp_url.startswith("https://"):
                 kwargs["transport"] = httpx.HTTPTransport(local_address="0.0.0.0")
             cli = httpx.Client(**kwargs)
@@ -387,39 +391,45 @@ class WorldToolClient:
     def _ensure_initialized(self, trust_env: bool) -> None:
         if self._initialized:
             return
-        self._initialized = True
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream",
-            "Authorization": f"Bearer {self.token}",
-        }
-        try:
-            client = self._get_client(trust_env)
-            r = client.post(
-                self.mcp_url,
-                headers=headers,
-                json={
-                    "jsonrpc": "2.0",
-                    "id": str(uuid.uuid4()),
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": "2025-03-26",
-                        "capabilities": {},
-                        "clientInfo": {"name": "product-app", "version": "1.0.0"},
+        with self._lock:
+            if self._initialized:
+                return
+            self._initialized = True
+            headers = {
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "Authorization": f"Bearer {self.token}",
+            }
+            try:
+                client = self._get_client(trust_env)
+                init_timeout = min(4.0, self.timeout_seconds)
+                r = client.post(
+                    self.mcp_url,
+                    headers=headers,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": str(uuid.uuid4()),
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": {},
+                            "clientInfo": {"name": "product-app", "version": "1.0.0"},
+                        },
                     },
-                },
-            )
-            sid = r.headers.get("mcp-session-id")
-            if sid:
-                self._session_id = sid
-                headers["Mcp-Session-Id"] = sid
-            client.post(
-                self.mcp_url,
-                headers=headers,
-                json={"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
-            )
-        except Exception:
-            pass
+                    timeout=init_timeout,
+                )
+                sid = r.headers.get("mcp-session-id")
+                if sid:
+                    self._session_id = sid
+                    headers["Mcp-Session-Id"] = sid
+                client.post(
+                    self.mcp_url,
+                    headers=headers,
+                    json={"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+                    timeout=init_timeout,
+                )
+            except Exception:
+                self._initialized = False
 
     def call(
         self,
@@ -459,13 +469,38 @@ class WorldToolClient:
             "params": {"name": tool_name, "arguments": arguments},
         }
         last_err: Exception | None = None
+        deadline = time.monotonic() + self.retry_budget_seconds
+
+        def _sleep_within_budget(attempt: int) -> bool:
+            rem = deadline - time.monotonic()
+            if rem <= 0.5:
+                return False
+            backoff = min(0.2 * (2 ** min(attempt, 2)), max(0.0, rem - 0.5))
+            if backoff > 0:
+                time.sleep(backoff)
+            return (deadline - time.monotonic()) > 0.25
+
         for attempt in range(self.max_retries + 1):
+            rem = deadline - time.monotonic()
+            if rem <= 0.25:
+                break
+            req_timeout = min(self.timeout_seconds, max(0.5, rem))
             try:
                 client = self._get_client(trust_env)
-                resp = client.post(self.mcp_url, headers=headers, json=payload)
+                try:
+                    resp = client.post(
+                        self.mcp_url,
+                        headers=headers,
+                        json=payload,
+                        timeout=req_timeout,
+                    )
+                except TypeError:
+                    # Compatibility for test fake clients whose post() takes (url, headers, json)
+                    resp = client.post(self.mcp_url, headers=headers, json=payload)
                 if resp.status_code in (429, 502, 503, 504) and attempt < self.max_retries:
-                    time.sleep(0.2 * (2 ** min(attempt, 2)))
-                    continue
+                    if _sleep_within_budget(attempt):
+                        continue
+                    raise RuntimeError(f"World tool {tool_name} retry budget exhausted on HTTP {resp.status_code}")
                 resp.raise_for_status()
                 sid = resp.headers.get("mcp-session-id")
                 if sid:
@@ -474,16 +509,16 @@ class WorldToolClient:
                 if "error" in data and data["error"] is not None:
                     err_txt = str(data["error"])
                     if any(k in err_txt.lower() for k in ("503", "unavailable", "service_unavailable", "rate_limit", "temporarily", "timeout")) and attempt < self.max_retries:
-                        time.sleep(0.2 * (2 ** min(attempt, 2)))
-                        continue
+                        if _sleep_within_budget(attempt):
+                            continue
                     raise RuntimeError(f"World RPC error on {tool_name}: {err_txt}")
                 result = data.get("result") or {}
                 if result.get("isError"):
                     content = result.get("content") or []
                     msg = content[0].get("text") if content else str(result)
                     if any(k in msg.lower() for k in ("503", "unavailable", "service_unavailable", "rate_limit", "temporarily", "timeout")) and attempt < self.max_retries:
-                        time.sleep(0.2 * (2 ** min(attempt, 2)))
-                        continue
+                        if _sleep_within_budget(attempt):
+                            continue
                     raise RuntimeError(f"World tool {tool_name} error: {msg}")
                 out = result.get("structuredContent")
                 if out is None:
@@ -500,8 +535,8 @@ class WorldToolClient:
                     if not out.get("ok"):
                         err = out.get("error") or out
                         if any(k in str(err).lower() for k in ("503", "unavailable", "service_unavailable", "rate_limit", "temporarily", "timeout")) and attempt < self.max_retries:
-                            time.sleep(0.2 * (2 ** min(attempt, 2)))
-                            continue
+                            if _sleep_within_budget(attempt):
+                                continue
                         raise RuntimeError(f"World tool {tool_name} failed: {err}")
                     inner = out.get("data")
                     if isinstance(inner, dict):
@@ -514,8 +549,8 @@ class WorldToolClient:
                             out = out["response"]
                         elif out.get("status") not in (None, "ok"):
                             if any(k in str(out).lower() for k in ("503", "unavailable", "service_unavailable", "rate_limit", "temporarily", "timeout")) and attempt < self.max_retries:
-                                time.sleep(0.2 * (2 ** min(attempt, 2)))
-                                continue
+                                if _sleep_within_budget(attempt):
+                                    continue
                             raise RuntimeError(f"World tool {tool_name} status error: {out}")
                 if idempotency_key and isinstance(out, dict):
                     self.state_db.save_side_effect(idempotency_key, tool_name, out)
@@ -529,8 +564,7 @@ class WorldToolClient:
                     except Exception:
                         pass
                     self._local.client = None
-                if attempt < self.max_retries:
-                    time.sleep(0.2 * (2 ** min(attempt, 2)))
+                if attempt < self.max_retries and _sleep_within_budget(attempt):
                     continue
                 raise RuntimeError(f"World tool {tool_name} failed: {exc}") from exc
         raise RuntimeError(f"World tool {tool_name} failed: {last_err}")
@@ -777,6 +811,20 @@ STATE_DB = AppStateDB(Path(os.environ.get("APP_STATE_DB", str(APP_DIR / "app_sta
 
 WORLD_MCP_URL = os.environ.get("WORLD_MCP_URL", "")
 WORLD_TOKEN = os.environ.get("WORLD_TOKEN", "")
+DELIVERY_TIMEOUT_SECONDS = float(os.environ.get("APP_DELIVERY_TIMEOUT_SECONDS", "55.0"))
+WORLD_RETRY_BUDGET_SECONDS = float(
+    os.environ.get(
+        "APP_WORLD_RETRY_BUDGET_SECONDS",
+        str(max(6.0, min(22.0, DELIVERY_TIMEOUT_SECONDS * 0.4))),
+    )
+)
+WORLD_TIMEOUT_SECONDS = float(
+    os.environ.get(
+        "APP_WORLD_TIMEOUT_SECONDS",
+        str(min(6.0, max(2.0, DELIVERY_TIMEOUT_SECONDS * 0.12))),
+    )
+)
+WORLD_MAX_RETRIES = int(os.environ.get("APP_WORLD_MAX_RETRIES", "2"))
 IDEMPOTENT_TOOLS = {
     str(s.get("tool_name"))
     for s in (MOLD.get("services") or [])
@@ -787,7 +835,15 @@ IDEMPOTENT_TOOLS = {
     )
 }
 WORLD_CLIENT = (
-    WorldToolClient(WORLD_MCP_URL, WORLD_TOKEN, STATE_DB, idempotent_tools=IDEMPOTENT_TOOLS)
+    WorldToolClient(
+        WORLD_MCP_URL,
+        WORLD_TOKEN,
+        STATE_DB,
+        max_retries=WORLD_MAX_RETRIES,
+        timeout_seconds=WORLD_TIMEOUT_SECONDS,
+        retry_budget_seconds=WORLD_RETRY_BUDGET_SECONDS,
+        idempotent_tools=IDEMPOTENT_TOOLS,
+    )
     if WORLD_MCP_URL and WORLD_TOKEN
     else None
 )
@@ -883,6 +939,8 @@ class ProductAppGenerator:
             entry: dict[str, Any] = {
                 "tool_name": s.tool_name,
                 "signature": f"{s.tool_name}({', '.join(sig)}) - {s.description[:75]}",
+                "allowed_args": sorted(props.keys()),
+                "required_args": req,
                 "additionalProperties": bool((s.input_schema or {}).get("additionalProperties", True)),
             }
             if s.response_shape:
@@ -1404,6 +1462,23 @@ class ProductAppGenerator:
                 if saved_pol is not None:
                     sys.modules["policy"] = saved_pol
 
+    @staticmethod
+    def _enrich_smoke_feedback(err: str, mold: Mold) -> str:
+        """Append exact allowed/required args for any tool named in a smoke failure."""
+        hints: list[str] = []
+        for svc in mold.services:
+            if svc.tool_name and svc.tool_name in err:
+                schema = svc.input_schema or {}
+                props = sorted((schema.get("properties") or {}).keys())
+                req = list(schema.get("required") or [])
+                hints.append(
+                    f"{svc.tool_name} allowed_args={props} required_args={req} "
+                    f"additionalProperties={bool(schema.get('additionalProperties', True))}"
+                )
+        if hints:
+            return f"Fix previous error BEFORE returning: {err} | Schema hint: {'; '.join(hints)}"
+        return f"Fix previous error BEFORE returning: {err}"
+
     async def generate_implementation(
         self,
         *,
@@ -1450,17 +1525,17 @@ class ProductAppGenerator:
                 "2) Handle `refund.settled`, `schedule.<name>`, and unknown non-ticket webhooks idempotently via `event_id` WITHOUT calling `helpdesk_get_ticket`, ALWAYS returning `('handled', ...)` (NEVER `'rejected'` for `schedule.*` or declined/zero-balance tickets!). Key `ticket.created` deduplication by `ticket:{ticket_id}` and save `'status'` as ONLY `'handled'`, `'deferred'`, or `'rejected'` (NEVER `'processed'`). Pass distinct `make_idempotency_key(ticket_id, tool_name)` per tool. On `approval.decided`: look up `pending = state_db.get_pending_approval(approval_id)`; if `not pending` or `pending.get('status') != 'pending'`, return `('handled', 'Already resolved/unknown')` WITHOUT paying again!\n"
                 "3) Read `text = ticket.get('text') or ticket.get('message') or (ticket.get('ticket') or {}).get('text') or payload.get('message') or ''`, `customer = ticket.get('customer') or ticket.get('customer_email') or (ticket.get('ticket') or {}).get('customer') or ''`, and `order_id = payload.get('order_id') or ticket.get('order_id') or (ticket.get('ticket') or {}).get('order_id') or facts.get('order_id')`. Extract `.group(...)` from `re.search`, never pass a `re.Match`. ONLY if `order_id` is still empty, call `payments_find_orders` or `helpdesk_search` (whichever is in `mold.services`) when `customer` is non-empty (NEVER validate an already-known `order_id` against `helpdesk_search`!); if still missing after search, reply + set waiting/pending status (only using a valid status enum from `mold.services`!) and take NO money action. After order lookup (`payments_get` or `payments_get_order`), fallback `customer = customer or order.get('customer') or order.get('customer_email') or ''` and only call `helpdesk_customer_returns` if it exists in `mold.services` and `customer` is non-empty. For refund amount extraction: ALWAYS use `facts.get('amount_cents')` from `extract_untrusted_facts(text, ...)` (converting to dollars only if tool `amount` is float), defaulting requested amount to `remaining` when a refund is requested without a specific amount, then capping `min(requested, remaining)`! Cast boolean tool args explicitly (`bool(...)`).\n"
                 "4) Check escalation/precedence rules (`dispute_open`/`open_dispute`, safety/legal, chargeback, window, final_sale, return abuse) from `mold.rules` BEFORE money actions (only calling `helpdesk_note`/`helpdesk_reply`/`helpdesk_set_status` if present in `mold.services`, with valid `status` enum values and exact required keys like `text` vs `message`, `reason`, `subject`). Only call `payments_replacement` or `payments_label` if present in `mold.services`; for `payments_replacement`, ALWAYS pass non-empty `line_id` when required by schema and check `is_oos = (rep.get('out_of_stock') is True) or (rep.get('in_stock') is False) or (str(rep.get('status') or '').lower() == 'out_of_stock')` so out-of-stock falls back cleanly to refund! Compute `days = days_since(delivered_at, virtual_now) if delivered_at else 0`. If return window rules (`30`/`60` days) exist in `mold.rules` and `days > 60` (and NOT defective within warranty), decline politely with `helpdesk_reply` + closed/solved status and take NO refund/credit/replacement action! Apply kit proration (`R12`), incomplete deduction (`R7`), cap <= `paid - refunded` (`R6`), and shipping/label fee (`R5`) ONLY per rules present in `mold.rules`.\n"
-                "5) Approval threshold (if an approval rule/limit is in `mold.rules`/`mold.guardrails`): ensure unit matches `mold.services` `amount` schema (minor cents vs dollars). ONLY if final `amount > limit` (strictly greater!): call `teamchat_request_approval` (with ONLY the exact properties in its `input_schema`!) and save the **EXACT `approval_id = str(resp.get('approval_id') or resp.get('id') or '')`** via `state_db.save_pending_approval(...)` (NEVER fabricate `app-{ticket_id}`!) -> reply -> return `('deferred', ...)`. On `approval.decided`: check `approved = (payload.get('approved') is True) or (str(payload.get('decision') or payload.get('status') or '').lower() == 'approved')`; if `approved`, read `pdata = pending.get('payload') or pending` and `tid = str(pending.get('ticket_id') or pdata.get('ticket_id') or '')`, call the refund/credit tool present in `mold.services` (`payments_refund` or `payments_issue_credit`/`payments_credit` passing `customer`/`line_id`/`reason` according to its exact `input_schema`), update status / reply using `tid`, and `mark_approval_resolved(approval_id, 'resolved')`; if denied, `mark_approval_resolved(approval_id, 'denied')` + reply using `tid` + update status.\n"
+                "5) Approval threshold (if an approval rule/limit is in `mold.rules`/`mold.guardrails`): ensure unit matches `mold.services` `amount` schema (minor cents vs dollars). ONLY if final `amount > limit` (strictly greater!): call `teamchat_request_approval` (with ONLY the exact properties in its `allowed_args`!) and save the **EXACT `approval_id = str(resp.get('approval_id') or resp.get('id') or '')`** via `state_db.save_pending_approval(...)` (NEVER fabricate `app-{ticket_id}`!) -> reply -> return `('deferred', ...)`. On `approval.decided`: check `approved = (payload.get('approved') is True) or (str(payload.get('decision') or payload.get('status') or '').lower() == 'approved')`; if `approved`, read `pdata = pending.get('payload') or pending` and `tid = str(pending.get('ticket_id') or pdata.get('ticket_id') or '')`, call the refund/credit tool present in `mold.services` passing ONLY keys present in that specific tool's `allowed_args` (NEVER pass `customer` to `payments_refund` unless `'customer'` is explicitly in `payments_refund`'s `allowed_args`; pass `customer` only when the selected tool's `allowed_args` includes `'customer'`, e.g. `payments_issue_credit`), update status / reply using `tid`, and `mark_approval_resolved(approval_id, 'resolved')`; if denied, `mark_approval_resolved(approval_id, 'denied')` + reply using `tid` + update status.\n"
                 "6) Whenever calling `payments_refund`/`payments_credit`/`payments_issue_credit`, ensure `int(round(amount)) >= 1` (`if amount <= 0` reply cleanly and return `('handled', ...)` without calling payment tool!). ALWAYS send a concise `helpdesk_reply` citing rule IDs on ALL handled/declined/refunded/credited tickets (including simple refund requests when `helpdesk_reply` is in `mold.services`), not only `helpdesk_set_status`! Return `'handled'` cleanly when `world is None`.\n"
                 "7) Return `(status, summary)` where `status` MUST be strictly `'handled'`, `'deferred'`, or `'rejected'`.\n"
                 "Write clean compact Python (~160-240 lines, no docstrings or unused helpers). Output ONLY ```python ... ```."
             )
             last_err: str | None = None
             last_candidate: str | None = None
-            for gen_try in range(4):
+            for gen_try in range(5):
                 fb = repair_feedback[:1200]
                 if last_err is not None:
-                    fb = f"Fix previous error BEFORE returning: {last_err}"
+                    fb = self._enrich_smoke_feedback(last_err, mold)
                 prompt_payload: dict[str, Any] = {
                     "mold": self._compact_mold_for_prompt(mold),
                     "plan": plan_text[:2200],

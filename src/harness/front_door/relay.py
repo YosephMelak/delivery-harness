@@ -145,10 +145,19 @@ class SimHoursRelayWorker:
 
         client = self._get_client()
         timeout_val = wall_timeout if wall_timeout is not None else float(self.wait_s + 12)
-        resp = await asyncio.wait_for(
-            client.post(self.relay_url, headers=headers, json=payload),
-            timeout=timeout_val,
-        )
+        try:
+            resp = await asyncio.wait_for(
+                client.post(self.relay_url, headers=headers, json=payload),
+                timeout=timeout_val,
+            )
+        except httpx.TransportError:
+            if self._client is not None and not self._client.is_closed:
+                try:
+                    await self._client.aclose()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._client = None
+            raise
         if resp.status_code >= 400:
             raise RuntimeError(f"Relay HTTP {resp.status_code} on {method}: {resp.text}")
         sid = resp.headers.get("mcp-session-id")
@@ -325,14 +334,19 @@ class SimHoursRelayWorker:
                 await self._client.aclose()
 
     async def _ack_message(self, message_id: str) -> None:
-        try:
-            await self._relay_call(
-                "endpoint_inbox_ack",
-                {"message_id": message_id},
-                wall_timeout=10.0,
-            )
-        except Exception as exc:  # noqa: BLE001
-            print(f"[RELAY] ack failed id={message_id}: {exc!r}", flush=True)
+        for attempt in range(2):
+            try:
+                await self._relay_call(
+                    "endpoint_inbox_ack",
+                    {"message_id": message_id},
+                    wall_timeout=10.0,
+                )
+                return
+            except Exception as exc:  # noqa: BLE001
+                if attempt == 0:
+                    await asyncio.sleep(0.1)
+                    continue
+                print(f"[RELAY] ack failed id={message_id}: {exc!r}", flush=True)
 
     async def _handle_and_reply(
         self,
@@ -351,20 +365,21 @@ class SimHoursRelayWorker:
                     output["summary"] = output["summary"][:500]
             if ack_task is not None and str(msg.get("kind") or "") not in {"health", "probe"}:
                 await ack_task
-            try:
-                reply_res = await self._relay_call(
-                    "endpoint_reply",
-                    {"message_id": message_id, "output": output},
-                    wall_timeout=15.0,
-                )
-            except Exception:
-                if ack_task is not None and not ack_task.done():
-                    await ack_task
-                reply_res = await self._relay_call(
-                    "endpoint_reply",
-                    {"message_id": message_id, "output": output},
-                    wall_timeout=15.0,
-                )
+            reply_res: dict[str, Any] = {}
+            for attempt in range(3):
+                try:
+                    reply_res = await self._relay_call(
+                        "endpoint_reply",
+                        {"message_id": message_id, "output": output},
+                        wall_timeout=15.0,
+                    )
+                    break
+                except Exception:
+                    if ack_task is not None and not ack_task.done():
+                        await ack_task
+                    if attempt == 2:
+                        raise
+                    await asyncio.sleep(0.1 * (attempt + 1))
             dt_ms = int((time.monotonic() - t0) * 1000)
             print(
                 f"[RELAY] replied id={message_id} status={reply_res.get('status')} dt_ms={dt_ms}",

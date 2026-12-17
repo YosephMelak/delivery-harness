@@ -390,3 +390,188 @@ def handle_delivery(*, request_id: str, kind: str, virtual_now: str, payload: di
     assert "line_id" in fake_llm.prompts[1]["user"]["repair_feedback"]
     assert "payments_replacement" in policy_text
     assert "payments_refund" in policy_text
+
+
+def test_world_tool_client_bounds_timeout_and_retry_budget(tmp_path: Path) -> None:
+    import importlib.util
+    import time as pytime
+    import httpx
+    from harness.orchestrator.app_generator import RUNTIME_LIB_PY
+
+    rl_path = tmp_path / "runtime_lib_budget.py"
+    rl_path.write_text(RUNTIME_LIB_PY, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("runtime_lib_budget", rl_path)
+    assert spec and spec.loader
+    rl_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rl_mod)
+
+    db = rl_mod.AppStateDB(tmp_path / "budget_state.db")
+    wt = rl_mod.WorldToolClient(
+        "http://127.0.0.1:9/mcp",
+        "tok",
+        db,
+        max_retries=10,
+        timeout_seconds=0.8,
+        retry_budget_seconds=1.1,
+    )
+    attempts = 0
+    seen_timeouts: list[float | None] = []
+
+    class _SlowTimeoutClient:
+        is_closed = False
+
+        def close(self) -> None:
+            return None
+
+        def post(self, url: str, headers: dict, json: dict, timeout: float | None = None) -> Any:
+            nonlocal attempts
+            attempts += 1
+            seen_timeouts.append(timeout)
+            pytime.sleep(0.35)
+            raise httpx.ReadTimeout("simulated world hang")
+
+    wt._initialized = True
+    wt._local.client = _SlowTimeoutClient()
+
+    t0 = pytime.monotonic()
+    with pytest.raises(RuntimeError, match="World tool helpdesk_get_ticket failed"):
+        wt.call("helpdesk_get_ticket", {"ticket_id": "t-1"})
+    elapsed = pytime.monotonic() - t0
+
+    assert elapsed < 2.2
+    assert attempts < 5
+    assert all(t is not None and t <= 0.8 for t in seen_timeouts)
+
+
+@pytest.mark.anyio
+async def test_app_generator_enriches_schema_feedback_for_payments_refund_and_expired_returns(
+    tmp_path: Path,
+) -> None:
+    from harness.discovery.mold import Mold, MoldGuardrails, MoldRule, ServiceSpec
+    from harness.llm import LLMResponse
+    from harness.orchestrator.app_generator import ProductAppGenerator
+
+    class _SchemaRepairLLM:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.prompts: list[dict[str, Any]] = []
+
+        async def complete(
+            self,
+            *,
+            system_prompt: str,
+            user_prompt: str,
+            model: str = "test-model",
+            **kwargs: Any,
+        ) -> LLMResponse:
+            self.calls += 1
+            self.prompts.append({"system": system_prompt, "user": json.loads(user_prompt)})
+            if self.calls == 1:
+                bad_code = '''```python
+from typing import Any
+from runtime_lib import AppStateDB, WorldToolClient, days_since, parse_virtual_date, round_money, make_idempotency_key, frame_untrusted_text, extract_untrusted_facts
+
+def handle_delivery(*, request_id: str, kind: str, virtual_now: str, payload: dict[str, Any], mold: dict[str, Any], state_db: AppStateDB, world: WorldToolClient | None) -> tuple[str, str]:
+    if world is None:
+        return ("handled", "offline")
+    if kind == "ticket.created":
+        tid = str(payload.get("ticket_id") or "")
+        t = world.call("helpdesk_get_ticket", {"ticket_id": tid})
+        oid = str(payload.get("order_id") or t.get("order_id") or "")
+        o = world.call("payments_get", {"order_id": oid})
+        world.call("payments_refund", {"order_id": oid, "line_id": "L1", "amount": 5000, "customer": "cust@example.com", "reason": "R1"}, idempotency_key=make_idempotency_key(tid, "payments_refund"))
+        return ("handled", "refunded")
+    return ("handled", "ok")
+```'''
+                return LLMResponse(text=bad_code, model=model, prompt_tokens=10, completion_tokens=10, cost_usd=0.0, duration_ms=5)
+
+            good_code = '''```python
+from typing import Any
+from runtime_lib import AppStateDB, WorldToolClient, days_since, parse_virtual_date, round_money, make_idempotency_key, frame_untrusted_text, extract_untrusted_facts
+
+def handle_delivery(*, request_id: str, kind: str, virtual_now: str, payload: dict[str, Any], mold: dict[str, Any], state_db: AppStateDB, world: WorldToolClient | None) -> tuple[str, str]:
+    if world is None:
+        return ("handled", "offline")
+    if kind == "approval.decided":
+        aid = str(payload.get("approval_id") or "")
+        pend = state_db.get_pending_approval(aid)
+        if not pend or pend.get("status") != "pending":
+            return ("handled", "already resolved")
+        pdata = pend.get("payload") or pend
+        world.call("payments_refund", {"order_id": pdata["order_id"], "line_id": "L1", "amount": pdata["amount"], "reason": "R10"}, idempotency_key=make_idempotency_key(aid, "payments_refund"))
+        state_db.mark_approval_resolved(aid, "resolved")
+        return ("handled", "approved")
+    if kind != "ticket.created":
+        return ("handled", f"ack {kind}")
+    tid = str(payload.get("ticket_id") or "")
+    t = world.call("helpdesk_get_ticket", {"ticket_id": tid})
+    oid = str(payload.get("order_id") or t.get("order_id") or "")
+    if not oid:
+        return ("handled", "need order")
+    o = world.call("payments_get", {"order_id": oid})
+    deliv = o.get("delivered_at") or o.get("delivery_date") or ""
+    if deliv and days_since(deliv, virtual_now) > 60:
+        return ("handled", "Politely declined past 60d window")
+    amt = int(o.get("paid") or 5000)
+    if amt > 25000:
+        ap = world.call("teamchat_request_approval", {"channel": "refund-approvals", "amount": amt, "reason": "R10"}, idempotency_key=make_idempotency_key(tid, "approval"))
+        state_db.save_pending_approval(str(ap.get("approval_id")), tid, {"order_id": oid, "amount": amt})
+        return ("deferred", "awaiting approval")
+    world.call("payments_refund", {"order_id": oid, "line_id": "L1", "amount": amt, "reason": "R1"}, idempotency_key=make_idempotency_key(tid, "payments_refund"))
+    return ("handled", "refunded")
+```'''
+            return LLMResponse(text=good_code, model=model, prompt_tokens=10, completion_tokens=10, cost_usd=0.0, duration_ms=5)
+
+    mold = Mold(
+        product_id="halden-schema-test",
+        version="v2",
+        order_id="halden-change-1",
+        run_id="run-schema",
+        client_name="Halden Trail",
+        created_at_virtual_now="2026-12-14T20:00:00Z",
+        overview="Holiday change test",
+        rules=[
+            MoldRule(id="R1", title="30d window", condition="<= 30 days", action="refund", precedence=10, source_citation="policy_read", is_default=False, decision_reason="R1"),
+            MoldRule(id="R2", title="60d window", condition="> 60 days", action="decline", precedence=20, source_citation="policy_read", is_default=False, decision_reason="R2"),
+        ],
+        services=[
+            ServiceSpec(tool_name="helpdesk_get_ticket", description="Get ticket", input_schema={"type": "object", "properties": {"ticket_id": {"type": "string"}}, "required": ["ticket_id"], "additionalProperties": False}),
+            ServiceSpec(tool_name="payments_get", description="Get payment", input_schema={"type": "object", "properties": {"order_id": {"type": "string"}}, "required": ["order_id"], "additionalProperties": False}),
+            ServiceSpec(
+                tool_name="payments_refund",
+                description="Refund payment",
+                requires_idempotency_key=True,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "amount": {"type": "integer", "minimum": 1},
+                        "idempotency_key": {"type": "string"},
+                        "line_id": {"type": "string"},
+                        "order_id": {"type": "string"},
+                        "reason": {"type": "string"},
+                    },
+                    "required": ["amount", "idempotency_key", "order_id", "reason"],
+                    "additionalProperties": False,
+                },
+            ),
+            ServiceSpec(
+                tool_name="teamchat_request_approval",
+                description="Request approval",
+                requires_idempotency_key=True,
+                input_schema={
+                    "type": "object",
+                    "properties": {"channel": {"type": "string"}, "amount": {"type": "integer"}, "reason": {"type": "string"}, "idempotency_key": {"type": "string"}},
+                    "required": ["channel", "amount", "reason", "idempotency_key"],
+                    "additionalProperties": False,
+                },
+            ),
+        ],
+        guardrails=MoldGuardrails(approval_limit=25000.0, approval_channel="refund-approvals", source_citation="tomas", is_default=False, decision_reason="threshold"),
+    )
+
+    llm = _SchemaRepairLLM()
+    gen = ProductAppGenerator(llm=llm)
+    await gen.generate_implementation(repo_dir=tmp_path, mold=mold, plan_text="# Plan", model="test-model")
+    assert llm.calls == 2
+    assert "payments_refund allowed_args=" in llm.prompts[1]["user"]["repair_feedback"]
+    assert "['amount', 'idempotency_key', 'line_id', 'order_id', 'reason']" in llm.prompts[1]["user"]["repair_feedback"]

@@ -712,3 +712,96 @@ async def test_discovery_multi_wave_deflection_rerouting_and_llm_fast_fallback(
     r = await gw.complete(system_prompt="hi", user_prompt="hello")
     assert r.model == "fb-model"
     assert called_urls == ["primary", "fallback"]
+
+
+@pytest.mark.anyio
+async def test_discovery_extracts_view_deadline_and_respects_time_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    app = FastAPI()
+
+    @app.post("/mcp")
+    async def world_slow(request: Request) -> JSONResponse:
+        body = await request.json()
+        req_id = body.get("id")
+        method = body.get("method")
+        params = body.get("params") or {}
+        if method == "tools/list":
+            return JSONResponse(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "tools": [
+                            {"name": "view", "description": "v"},
+                            {"name": "ask_person", "description": "a"},
+                        ]
+                    },
+                }
+            )
+        if method == "tools/call":
+            name = params.get("name")
+            if name == "view":
+                return JSONResponse(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "structuredContent": {
+                                "virtual_now": "2026-12-17T06:00:00Z",
+                                "scenario": {
+                                    "instruction_md": "Answer every deliver call within 45 seconds.",
+                                },
+                                "personas": [
+                                    {
+                                        "id": "ops",
+                                        "role": "ops",
+                                        "suggested_questions": [f"Q{i}?" for i in range(12)],
+                                    }
+                                ],
+                            }
+                        },
+                    }
+                )
+            if name == "ask_person":
+                await asyncio.sleep(0.05)
+                return JSONResponse(
+                    {"jsonrpc": "2.0", "id": req_id, "result": {"structuredContent": {"answer": "OK"}}}
+                )
+        return JSONResponse({"jsonrpc": "2.0", "id": req_id, "result": {}})
+
+    _patch_httpx_for_asgi(monkeypatch, app)
+    world = WorldMCPClient(
+        mcp_url="http://mock-world/mcp",
+        factory_token="ft",
+        app_token="at",
+        conversations_dir=tmp_path / "conv",
+        order_id="ord-budget",
+        run_id="run-budget",
+        product_id="prod-budget",
+    )
+    engine = DiscoveryEngine(llm=None, discovery_time_budget_seconds=5.0)
+    # Override monotonic only after init by verifying short-circuit on past deadline via _ask_batch
+    mold = await engine.discover_and_build_mold(
+        world=world,
+        product_id="prod-budget",
+        version="v1",
+        order_id="ord-budget",
+        run_id="run-budget",
+        client_name="Budget Client",
+        request_text="Build app",
+        virtual_now="2026-12-17T06:00:00Z",
+    )
+    assert mold.delivery_deadline_seconds == 45.0
+
+    pre_turns = world.questions_asked
+    from harness.discovery.engine import PlannedQuestion
+
+    await engine._ask_batch(
+        world,
+        [PlannedQuestion("ops", "Should be skipped because deadline passed?")],
+        deadline=time.monotonic() - 1.0,
+    )
+    assert world.questions_asked == pre_turns

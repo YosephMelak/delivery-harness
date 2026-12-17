@@ -81,6 +81,7 @@ class Mold(BaseModel):
     run_id: str
     client_name: str
     created_at_virtual_now: str
+    delivery_deadline_seconds: float | None = None
     overview: str
     reply_style: str = ""
     success_metrics: list[SuccessMetric] = Field(default_factory=list)

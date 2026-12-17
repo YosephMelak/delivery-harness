@@ -56,6 +56,7 @@ class PipelineResult:
     repo_url: str
     commit_sha: str
     issue_number: int
+    delivery_deadline_seconds: float | None = None
 
 
 class StagePipeline:
@@ -259,13 +260,35 @@ class StagePipeline:
             t2 = time.perf_counter()
             impl_route = self.router.route_for("implement")
             print(f"[PIPELINE] implement start attempt={attempt + 1} model={impl_route.model}", flush=True)
-            impl_usage = await generator.generate_implementation(
-                mold=mold,
-                plan_text=plan_text,
-                repo_dir=repo_dir,
-                model=impl_route.model,
-                repair_feedback=repair_feedback,
-            )
+            try:
+                impl_usage = await generator.generate_implementation(
+                    mold=mold,
+                    plan_text=plan_text,
+                    repo_dir=repo_dir,
+                    model=impl_route.model,
+                    repair_feedback=repair_feedback,
+                )
+            except Exception:
+                self.ledger.append_stage(
+                    StageLedgerEntry.create(
+                        run_id=order.run_id,
+                        order_id=order.order_id,
+                        product=product_id,
+                        version=version,
+                        stage="implement",
+                        harness=impl_route.harness,
+                        model=impl_route.model,
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                        cost=0.0,
+                        time_seconds=time.perf_counter() - t2,
+                        outcome="failed",
+                        commit=final_commit.commit_sha,
+                        issue=issue_ref,
+                        routing_policy=self.router.policy_name,
+                    )
+                )
+                raise
             print(f"[PIPELINE] implement done ({time.perf_counter() - t2:.1f}s)", flush=True)
             final_commit = await asyncio.to_thread(
                 self.git_manager.commit_changes,
@@ -363,4 +386,5 @@ class StagePipeline:
             repo_url=repo_url,
             commit_sha=final_commit.commit_sha,
             issue_number=issue.number,
+            delivery_deadline_seconds=mold.delivery_deadline_seconds,
         )

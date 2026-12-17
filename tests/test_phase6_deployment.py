@@ -369,3 +369,39 @@ def test_delivery_watcher_escalates_failures_to_issues(tmp_path: Path) -> None:
     assert created == [1]
     issues = json.loads((repo_dir / ".harness_issues.json").read_text(encoding="utf-8"))
     assert "watch: investigate rejected on v1" in issues[0]["title"]
+
+
+@pytest.mark.anyio
+async def test_blue_green_wires_scenario_deadline_to_app_env_and_routing(tmp_path: Path) -> None:
+    deployer = BlueGreenDeployer(workdir=tmp_path / "workdir")
+    v1_dir = _make_app_dir(tmp_path, "prod-deadline", "v1", slow_delay=0.0)
+    (v1_dir / "policy.py").write_text(
+        "import os\n"
+        "def handle_delivery(*, request_id, kind, virtual_now, payload, mold, state_db, world):\n"
+        "    return 'handled', os.environ.get('APP_DELIVERY_TIMEOUT_SECONDS', '') + '|' + os.environ.get('APP_WORLD_RETRY_BUDGET_SECONDS', '')\n",
+        encoding="utf-8",
+    )
+    try:
+        await deployer.deploy_and_switch(
+            product_id="prod-deadline",
+            version="v1",
+            commit_sha="sha-dl",
+            repo_dir=v1_dir,
+            world_mcp_url="http://127.0.0.1:9/mcp",
+            app_token="atok",
+            delivery_deadline_seconds=45.0,
+        )
+        assert deployer._product_delivery_timeouts["prod-deadline"] == 40.0
+        out = await deployer.route_delivery(
+            DeliverInput(
+                product_id="prod-deadline",
+                request_id="req-dl-1",
+                kind="ticket.created",
+                virtual_now="2026-12-17T06:00:00Z",
+                payload={},
+            )
+        )
+        assert out.status == "handled"
+        assert out.summary == "40.00|16.00"
+    finally:
+        await deployer.shutdown_all()

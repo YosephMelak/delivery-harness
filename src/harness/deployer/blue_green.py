@@ -47,18 +47,28 @@ class BlueGreenDeployer:
         self,
         *,
         workdir: Path,
-        health_timeout_seconds: float = 20.0,
-        drain_timeout_seconds: float = 15.0,
+        health_timeout_seconds: float | None = None,
+        drain_timeout_seconds: float | None = None,
         delivery_timeout_seconds: float | None = None,
     ) -> None:
         self.workdir = workdir
-        self.health_timeout_seconds = health_timeout_seconds
-        self.drain_timeout_seconds = drain_timeout_seconds
+        self.health_timeout_seconds = (
+            health_timeout_seconds
+            if health_timeout_seconds is not None
+            else float(os.environ.get("HARNESS_HEALTH_TIMEOUT_SECONDS", "20.0"))
+        )
+        self.drain_timeout_seconds = (
+            drain_timeout_seconds
+            if drain_timeout_seconds is not None
+            else float(os.environ.get("HARNESS_DRAIN_TIMEOUT_SECONDS", "15.0"))
+        )
+        self._explicit_delivery_timeout = delivery_timeout_seconds is not None
         self.delivery_timeout_seconds = (
             delivery_timeout_seconds
             if delivery_timeout_seconds is not None
             else float(os.environ.get("HARNESS_DELIVERY_TIMEOUT_SECONDS", "55.0"))
         )
+        self._product_delivery_timeouts: dict[str, float] = {}
         self._active_slots: dict[str, DeploymentSlot] = {}
         self._draining_slots: list[DeploymentSlot] = []
         self._lock = asyncio.Lock()
@@ -75,9 +85,20 @@ class BlueGreenDeployer:
         repo_dir: Path,
         world_mcp_url: str,
         app_token: str,
+        delivery_deadline_seconds: float | None = None,
         extra_env: dict[str, str] | None = None,
     ) -> DeploymentSlot:
         """Start the new version beside the old one, verify health, swap atomically, and drain old."""
+        if delivery_deadline_seconds is not None and delivery_deadline_seconds > 0:
+            bounded = max(5.0, min(delivery_deadline_seconds - 5.0, delivery_deadline_seconds * 0.9))
+            if self._explicit_delivery_timeout or os.environ.get("HARNESS_DELIVERY_TIMEOUT_SECONDS"):
+                effective_delivery_timeout = min(self.delivery_timeout_seconds, max(5.0, delivery_deadline_seconds - 4.0))
+            else:
+                effective_delivery_timeout = bounded
+        else:
+            effective_delivery_timeout = self.delivery_timeout_seconds
+        self._product_delivery_timeouts[product_id] = effective_delivery_timeout
+
         port = _find_free_port()
         base_url = f"http://127.0.0.1:{port}"
         state_db = self.workdir / "state" / f"{product_id}_app.db"
@@ -89,6 +110,16 @@ class BlueGreenDeployer:
         env["WORLD_MCP_URL"] = world_mcp_url
         env["WORLD_TOKEN"] = app_token
         env["PYTHONPATH"] = str(repo_dir.resolve())
+        env.setdefault("APP_DELIVERY_TIMEOUT_SECONDS", f"{effective_delivery_timeout:.2f}")
+        env.setdefault(
+            "APP_WORLD_RETRY_BUDGET_SECONDS",
+            f"{max(6.0, min(22.0, effective_delivery_timeout * 0.4)):.2f}",
+        )
+        env.setdefault(
+            "APP_WORLD_TIMEOUT_SECONDS",
+            f"{min(6.0, max(2.0, effective_delivery_timeout * 0.12)):.2f}",
+        )
+        env.setdefault("APP_WORLD_MAX_RETRIES", "2")
         if os.environ.get("SIMHOURS_MODEL_OPENAI_BASE_URL") or os.environ.get("HARNESS_MODEL_OPENAI_BASE_URL"):
             env.setdefault(
                 "APP_MODEL_OPENAI_BASE_URL",
@@ -219,9 +250,12 @@ class BlueGreenDeployer:
                 )
             slot.in_flight += 1
 
+        timeout = self._product_delivery_timeouts.get(
+            delivery.product_id, self.delivery_timeout_seconds
+        )
         try:
             async with httpx.AsyncClient(
-                timeout=self.delivery_timeout_seconds, trust_env=False
+                timeout=timeout, trust_env=False
             ) as client:
                 resp = await client.post(
                     f"{slot.base_url}/deliver",

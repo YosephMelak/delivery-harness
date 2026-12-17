@@ -714,3 +714,131 @@ def test_front_door_persists_orders_and_cached_deliveries_across_restart(tmp_pat
     assert d2.status_code == 200
     assert d2.json()["result"]["structuredContent"]["summary"] == "Processed before restart"
     assert calls_after_restart == []
+
+
+def test_deliver_enforces_world_expires_at_and_live_guardrails(tmp_path: Path) -> None:
+    from harness.guardrails import RunGuardrails
+
+    cfg = load_config({"SIMHOURS_WORKDIR": str(tmp_path), "SIMHOURS_REGISTRATION_SECRET": SECRET})
+    routed: list[str] = []
+
+    async def fake_router(inp: DeliverInput) -> DeliverOutput:
+        routed.append(inp.request_id)
+        return DeliverOutput(
+            request_id=inp.request_id,
+            status="handled",
+            served_by_version="v1",
+            summary="ok",
+        )
+
+    app = create_app(
+        cfg,
+        delivery_router=fake_router,
+        deliveries_dir=tmp_path / "deliveries",
+        allow_unauth_local=False,
+    )
+    client = TestClient(app)
+
+    # 1) Expired world.expires_at blocks live deliver
+    _signed_post(
+        client,
+        "/mcp",
+        {
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "submit_order",
+                "arguments": {
+                    "order_id": "ord-exp-1",
+                    "run_id": "run-exp-1",
+                    "kind": "new_product",
+                    "product_id": "prod-exp-1",
+                    "client_name": "Expired Shop",
+                    "request_text": "Handle",
+                    "world": {
+                        "mcp_url": "https://world.example/mcp",
+                        "factory_token": "ft",
+                        "app_token": "at",
+                        "expires_at": "2020-01-01T00:00:00Z",
+                    },
+                    "virtual_now": "2026-12-17T06:00:00Z",
+                },
+            },
+        },
+    )
+    exp_deliv = _signed_post(
+        client,
+        "/mcp",
+        {
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "deliver",
+                "arguments": {
+                    "product_id": "prod-exp-1",
+                    "request_id": "req-exp-1",
+                    "kind": "ticket.created",
+                    "virtual_now": "2026-12-17T06:05:00Z",
+                    "payload": {"ticket_id": "t-1"},
+                },
+            },
+        },
+    )
+    exp_out = exp_deliv.json()["result"]["structuredContent"]
+    assert exp_out["status"] == "rejected"
+    assert "expired" in exp_out["summary"].lower()
+
+    # 2) Active kill switch / exceeded budget blocks live deliver
+    _signed_post(
+        client,
+        "/mcp",
+        {
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "submit_order",
+                "arguments": {
+                    "order_id": "ord-kill-1",
+                    "run_id": "run-kill-1",
+                    "kind": "new_product",
+                    "product_id": "prod-kill-1",
+                    "client_name": "Guarded Shop",
+                    "request_text": "Handle",
+                    "world": {
+                        "mcp_url": "https://world.example/mcp",
+                        "factory_token": "ft",
+                        "app_token": "at",
+                        "expires_at": "2099-01-01T00:00:00Z",
+                    },
+                    "virtual_now": "2026-12-17T06:00:00Z",
+                },
+            },
+        },
+    )
+    RunGuardrails.from_config(cfg, "run-kill-1").trigger_kill_switch()
+    kill_deliv = _signed_post(
+        client,
+        "/mcp",
+        {
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "deliver",
+                "arguments": {
+                    "product_id": "prod-kill-1",
+                    "request_id": "req-kill-1",
+                    "kind": "ticket.created",
+                    "virtual_now": "2026-12-17T06:05:00Z",
+                    "payload": {"ticket_id": "t-2"},
+                },
+            },
+        },
+    )
+    kill_out = kill_deliv.json()["result"]["structuredContent"]
+    assert kill_out["status"] == "rejected"
+    assert "guardrail" in kill_out["summary"].lower()
+    assert routed == []

@@ -405,3 +405,106 @@ async def test_blue_green_wires_scenario_deadline_to_app_env_and_routing(tmp_pat
         assert out.summary == "40.00|16.00"
     finally:
         await deployer.shutdown_all()
+
+
+@pytest.mark.anyio
+async def test_blue_green_recover_live_slots_and_delivery_usage_telemetry(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient as FastAPITestClient
+    from harness.front_door.models import SubmitOrderInput
+    from harness.front_door.store import FrontDoorStore
+    from harness.guardrails import RunGuardrails
+
+    workdir = tmp_path / "workdir"
+    repo_dir = _make_app_dir(workdir / "products", "prod-rec", "v1", slow_delay=0.0)
+    # _make_app_dir creates prod-rec_v1; move to expected workdir/products/prod-rec path
+    target_repo = workdir / "products" / "prod-rec"
+    repo_dir.rename(target_repo)
+    (target_repo / "policy.py").write_text(
+        "from runtime_lib import _record_nlu_usage\n"
+        "def handle_delivery(*, request_id, kind, virtual_now, payload, mold, state_db, world):\n"
+        "    _record_nlu_usage(120, 30, 0.05)\n"
+        "    return 'handled', 'recovered-and-billed'\n",
+        encoding="utf-8",
+    )
+
+    store = FrontDoorStore(workdir / "front_door.db", tmp_path / "deliveries")
+    order = SubmitOrderInput.model_validate(
+        {
+            "order_id": "ord-rec-1",
+            "run_id": "run-rec-1",
+            "kind": "new_product",
+            "product_id": "prod-rec",
+            "client_name": "Recover Client",
+            "request_text": "Handle",
+            "world": {
+                "mcp_url": "http://127.0.0.1:9/mcp",
+                "factory_token": "ft",
+                "app_token": "at",
+                "expires_at": "2099-01-01T00:00:00Z",
+            },
+            "virtual_now": "2026-12-17T06:00:00Z",
+            "model_gateway": {"budget_usd": 0.08},
+        }
+    )
+    store.create_or_get_order(order, "prod-rec")
+    store.update_order_status("ord-rec-1", state="live", stage="live", note="live", release="v1", run_id="run-rec-1")
+
+    cfg = load_config({"SIMHOURS_WORKDIR": str(workdir), "SIMHOURS_REGISTRATION_SECRET": SECRET})
+    app = create_app(
+        cfg,
+        deliveries_dir=tmp_path / "deliveries",
+        ledger_dir=tmp_path / "ledger",
+        allow_unauth_local=False,
+    )
+    with FastAPITestClient(app) as client:
+        assert app.state.deployer.get_active_slot("prod-rec") is not None
+        raw1 = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "deliver",
+                    "arguments": {
+                        "product_id": "prod-rec",
+                        "request_id": "req-rec-1",
+                        "kind": "ticket.created",
+                        "virtual_now": "2026-12-17T06:01:00Z",
+                        "payload": {"ticket_id": "t-1"},
+                    },
+                },
+            }
+        ).encode("utf-8")
+        r1 = client.post("/mcp", content=raw1, headers=_signed_headers(SECRET, raw1))
+        assert r1.status_code == 200
+        assert r1.json()["result"]["structuredContent"]["status"] == "handled"
+
+        # Spend of 0.05 recorded; a second call pushes to 0.10 > budget 0.08 -> blocked
+        raw2 = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "deliver",
+                    "arguments": {
+                        "product_id": "prod-rec",
+                        "request_id": "req-rec-2",
+                        "kind": "ticket.created",
+                        "virtual_now": "2026-12-17T06:02:00Z",
+                        "payload": {"ticket_id": "t-2"},
+                    },
+                },
+            }
+        ).encode("utf-8")
+        r2 = client.post("/mcp", content=raw2, headers=_signed_headers(SECRET, raw2))
+        assert r2.json()["result"]["structuredContent"]["status"] == "rejected"
+
+        watch_lines = [
+            json.loads(ln)
+            for ln in (tmp_path / "ledger" / "watch_events.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        assert watch_lines[0]["tokens"] == 150
+        assert watch_lines[0]["cost_usd"] == 0.05
+        assert RunGuardrails.from_config(cfg, "run-rec-1").spent_usd == 0.10

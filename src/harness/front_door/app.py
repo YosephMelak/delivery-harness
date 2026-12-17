@@ -27,6 +27,7 @@ from harness.front_door.models import (
     SubmitOrderInput,
 )
 from harness.front_door.store import FrontDoorStore
+from harness.guardrails import GuardrailError, RunGuardrails
 from harness.orchestrator.runner import HarnessOrchestrator
 from harness.telemetry.watcher import DeliveryWatcher
 
@@ -117,6 +118,27 @@ def create_app(
 
             t0 = time.perf_counter()
             out = await deployer.route_delivery(delivery)
+            metrics = deployer.pop_delivery_metrics(delivery.product_id, delivery.request_id)
+            prompt_toks = int(metrics.get("prompt_tokens", 0) or 0)
+            comp_toks = int(metrics.get("completion_tokens", 0) or 0)
+            cost_usd = float(metrics.get("cost_usd", 0.0) or 0.0)
+            if cost_usd > 0:
+                run_id = store.get_run_id_for_product(delivery.product_id)
+                if run_id and run_id != "unknown-run":
+                    try:
+                        guard = RunGuardrails.from_config(
+                            cfg,
+                            run_id,
+                            budget_override_usd=store.get_budget_for_product(delivery.product_id),
+                        )
+                        guard.record_spend(cost_usd)
+                    except GuardrailError as exc:
+                        out = DeliverOutput(
+                            request_id=out.request_id,
+                            status="rejected",
+                            served_by_version=out.served_by_version,
+                            summary=f"Delivery budget exceeded: {exc}",
+                        )
             watcher.record_event(
                 product_id=delivery.product_id,
                 request_id=delivery.request_id,
@@ -124,6 +146,8 @@ def create_app(
                 status=out.status,
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
                 error=out.summary if out.status == "rejected" else "",
+                tokens=prompt_toks + comp_toks,
+                cost_usd=cost_usd,
             )
             return out
 
@@ -152,6 +176,8 @@ def create_app(
 
         relay_worker: SimHoursRelayWorker | None = None
         relay_task: asyncio.Task[None] | None = None
+        if delivery_router is None:
+            await deployer.recover_live_slots(store)
         if cfg.relay_key:
             relay_worker = SimHoursRelayWorker(
                 service=service,

@@ -300,6 +300,68 @@ class FrontDoorStore:
             ).fetchone()
             return str(row["run_id"]) if row is not None else "unknown-run"
 
+    def get_world_for_product(self, product_id: str) -> dict[str, Any] | None:
+        """Return latest stored world dict (including expires_at) for product_id."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT world_json FROM orders WHERE product_id = ? ORDER BY updated_at_utc DESC LIMIT 1",
+                (product_id,),
+            ).fetchone()
+            if row is None or not row["world_json"]:
+                return None
+            try:
+                parsed = json.loads(row["world_json"])
+                return parsed if isinstance(parsed, dict) else None
+            except json.JSONDecodeError:
+                return None
+
+    def get_budget_for_product(self, product_id: str) -> float | None:
+        """Return model_gateway budget_usd for product_id if configured."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT model_gateway_json FROM orders WHERE product_id = ? AND model_gateway_json IS NOT NULL ORDER BY updated_at_utc DESC LIMIT 1",
+                (product_id,),
+            ).fetchone()
+            if row is None or not row["model_gateway_json"]:
+                return None
+            try:
+                gw = json.loads(row["model_gateway_json"])
+                raw = gw.get("budget_usd") if isinstance(gw, dict) else None
+                return float(raw) if raw is not None else None
+            except (json.JSONDecodeError, TypeError, ValueError):
+                return None
+
+    def list_live_deployments(self) -> list[dict[str, Any]]:
+        """Return latest live order metadata per product_id for restart recovery."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT o.product_id, o.run_id, o.order_id, o.world_json,
+                       o.model_gateway_json, o.release_json, o.updated_at_utc
+                FROM orders o
+                WHERE o.state = 'live'
+                  AND o.updated_at_utc = (
+                      SELECT MAX(o2.updated_at_utc)
+                      FROM orders o2
+                      WHERE o2.product_id = o.product_id
+                  )
+                ORDER BY o.updated_at_utc ASC
+                """
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                out.append(
+                    {
+                        "product_id": str(r["product_id"]),
+                        "run_id": str(r["run_id"]),
+                        "order_id": str(r["order_id"]),
+                        "world": json.loads(r["world_json"]) if r["world_json"] else {},
+                        "model_gateway": json.loads(r["model_gateway_json"]) if r["model_gateway_json"] else None,
+                        "release": str(r["release_json"]) if r["release_json"] else "v1",
+                    }
+                )
+            return out
+
     def get_product_id_for_run(self, run_id: str) -> str:
         """Resolve product_id associated with run_id."""
         with self._lock, self._connect() as conn:

@@ -146,6 +146,7 @@ class HarnessOrchestrator:
             order_id=order.order_id,
             run_id=order.run_id,
             product_id=result.product_id,
+            expires_at=order.world.expires_at,
         )
 
         image_digest = os.environ.get("HARNESS_IMAGE_DIGEST")

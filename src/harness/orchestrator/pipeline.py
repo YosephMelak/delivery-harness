@@ -124,6 +124,7 @@ class StagePipeline:
             order_id=order.order_id,
             run_id=order.run_id,
             product_id=product_id,
+            expires_at=order.world.expires_at,
         )
         # Verify world.view() responds before creating external GitHub repos/issues
         await world.view(token_mode="factory")

@@ -499,3 +499,118 @@ def test_practice_stub_and_smoke_stub_align_live_schemas() -> None:
     assert s_rep["out_of_stock"] is True and s_rep["in_stock"] is False
     smoke_stub.call("teamchat_request_approval", {"channel": "#approvals", "amount": 30000})
     assert smoke_stub.calls[-1][1]["channel"] == "approvals"
+
+
+@pytest.mark.anyio
+async def test_examiner_generalizes_to_non_ticket_domain_and_records_rule_mutants(
+    tmp_path: Path,
+) -> None:
+    from harness.discovery.mold import DeliveryKindSpec, ServiceSpec, write_mold_files
+    from harness.examiner.gate import HoldoutGate
+    from harness.orchestrator.app_generator import APP_PY, RUNTIME_LIB_PY
+
+    mold = Mold(
+        product_id="friday-billing-v1",
+        version="v1",
+        order_id="ord-fri-1",
+        run_id="run-fri-1",
+        client_name="Northwind Billing",
+        created_at_virtual_now="2026-12-18T06:00:00Z",
+        overview="Automated invoice reconciliation and nightly ledger close.",
+        services=[
+            ServiceSpec(
+                tool_name="invoices_fetch",
+                description="Fetch invoice",
+                mutating=False,
+                input_schema={"type": "object", "properties": {"invoice_id": {"type": "string"}}, "required": ["invoice_id"]},
+                response_shape={"invoice_id": "str", "amount_cents": "int", "days_overdue": "int"},
+            ),
+            ServiceSpec(
+                tool_name="ledger_post_entry",
+                description="Post ledger adjustment",
+                mutating=True,
+                requires_idempotency_key=True,
+                input_schema={"type": "object", "properties": {"invoice_id": {"type": "string"}, "amount": {"type": "integer"}, "idempotency_key": {"type": "string"}}, "required": ["invoice_id", "amount", "idempotency_key"]},
+                response_shape={"posted": "bool"},
+            ),
+        ],
+        delivery_kinds=[
+            DeliveryKindSpec(
+                kind="invoice.submitted",
+                description="Incoming vendor invoice",
+                payload_fields=["invoice_id", "subject", "notes"],
+                duplicate_possible=True,
+                source_citation="conversation:q1 (ops)",
+                is_default=False,
+                decision_reason="Primary domain event.",
+            ),
+            DeliveryKindSpec(
+                kind="schedule.nightly_close",
+                description="Nightly reconciliation job",
+                payload_fields=["batch_date"],
+                duplicate_possible=True,
+                source_citation="conversation:q2 (it)",
+                is_default=False,
+                decision_reason="Scheduled batch job.",
+            ),
+        ],
+        rules=[
+            MoldRule(
+                id="B1",
+                title="Auto-post valid invoices within 30 days",
+                condition="days <= 30 and amount <= 25000",
+                action="post ledger entry with idempotency_key",
+                precedence=10,
+                source_citation="conversation:q1 (ops)",
+                is_default=False,
+                decision_reason="Core billing rule.",
+            )
+        ],
+        guardrails=MoldGuardrails(approval_limit=25000.0, approval_channel="finance", source_citation="tomas", is_default=False, decision_reason="Threshold"),
+    )
+
+    product_dir = tmp_path / "product"
+    product_dir.mkdir(parents=True, exist_ok=True)
+    write_mold_files(mold, product_dir)
+    (product_dir / "runtime_lib.py").write_text(RUNTIME_LIB_PY, encoding="utf-8")
+    (product_dir / "app.py").write_text(APP_PY, encoding="utf-8")
+    (product_dir / "policy.py").write_text(
+        "from runtime_lib import AppStateDB, WorldToolClient, make_idempotency_key, frame_untrusted_payload\n"
+        "def handle_delivery(*, request_id, kind, virtual_now, payload, mold, state_db, world):\n"
+        "    if kind == 'schedule.nightly_close':\n"
+        "        return 'handled', 'nightly close complete'\n"
+        "    if kind == 'approval.decided':\n"
+        "        return 'handled', 'approval ack'\n"
+        "    _ = frame_untrusted_payload(payload)\n"
+        "    if world is None:\n"
+        "        return 'handled', 'offline'\n"
+        "    days = 10\n"
+        "    amount = 5000\n"
+        "    if days <= 30 and amount > 25000:\n"
+        "        return 'deferred', 'needs approval'\n"
+        "    world.call('invoices_fetch', {'invoice_id': str(payload.get('invoice_id') or 'inv-1')})\n"
+        "    world.call('ledger_post_entry', {'invoice_id': 'inv-1', 'amount': amount}, idempotency_key=make_idempotency_key(request_id, 'ledger'))\n"
+        "    return 'handled', 'posted invoice'\n",
+        encoding="utf-8",
+    )
+
+    # Verify non-ticket app passes smoke test cleanly
+    smoke_err = ProductAppGenerator._smoke_test_policy((product_dir / "policy.py").read_text(encoding="utf-8"), mold)
+    assert smoke_err is None
+
+    # Verify HoldoutGate checks isolation, runs non-ticket kinds, and records rule-level mutants
+    checks_dir = tmp_path / "checks-vault"
+    with pytest.raises(RuntimeError, match="Holdout isolation violation"):
+        HoldoutGate.verify_builder_isolation(product_dir, product_dir / "nested-checks")
+
+    gate = HoldoutGate(checks_dir=checks_dir, examiner_llm=None, money_repeat_trials=2)
+    world = WorldMCPClient("http://127.0.0.1:9/mcp", "ft", "at")
+    verdict = await gate.evaluate(product_dir, mold, world, "examiner-model")
+    assert verdict.passed is True
+
+    muts = json.loads((checks_dir / "mutations" / "friday-billing-v1_v1.json").read_text(encoding="utf-8"))
+    mut_ids = {m["mutant_id"] for m in muts}
+    assert {"mut_off_by_one_threshold", "mut_boundary_day_shift", "mut_drop_idempotency_key"}.issubset(mut_ids)
+
+    suite = json.loads((checks_dir / "suites" / "friday-billing-v1" / "v1" / "checks.json").read_text(encoding="utf-8"))
+    assert any(c["kind"] == "schedule.nightly_close" for c in suite)

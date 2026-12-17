@@ -18,6 +18,7 @@ from harness.front_door.models import (
     SubmitOrderOutput,
 )
 from harness.front_door.store import FrontDoorStore
+from harness.guardrails import GuardrailError, RunGuardrails, is_timestamp_expired
 
 OrderRunner = Callable[[SubmitOrderInput, str, FrontDoorStore], Awaitable[None]]
 DeliveryRouter = Callable[[DeliverInput], Awaitable[DeliverOutput]]
@@ -151,7 +152,36 @@ class FrontDoorService:
                 return cached
 
             started = time.perf_counter()
-            result = await self.delivery_router(inp)
+            world_cfg = self.store.get_world_for_product(inp.product_id)
+            if world_cfg and is_timestamp_expired(world_cfg.get("expires_at")):
+                result = DeliverOutput(
+                    request_id=inp.request_id,
+                    status="rejected",
+                    served_by_version="unassigned",
+                    summary=f"World credentials expired at {world_cfg.get('expires_at')}.",
+                )
+            else:
+                run_id = self.store.get_run_id_for_product(inp.product_id)
+                blocked_msg: str | None = None
+                if run_id and run_id != "unknown-run":
+                    try:
+                        guard = RunGuardrails.from_config(
+                            self.config,
+                            run_id,
+                            budget_override_usd=self.store.get_budget_for_product(inp.product_id),
+                        )
+                        guard.check_can_spend(0.0)
+                    except GuardrailError as exc:
+                        blocked_msg = str(exc)
+                if blocked_msg is not None:
+                    result = DeliverOutput(
+                        request_id=inp.request_id,
+                        status="rejected",
+                        served_by_version="unassigned",
+                        summary=f"Delivery blocked by guardrail: {blocked_msg}",
+                    )
+                else:
+                    result = await self.delivery_router(inp)
             if len(result.summary) > 2000:
                 result = result.model_copy(update={"summary": result.summary[:1997] + "..."})
             elapsed_ms = (time.perf_counter() - started) * 1000.0

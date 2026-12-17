@@ -29,6 +29,8 @@ class DeliveryWatcher:
         latency_ms: float,
         error: str = "",
         retries: int = 0,
+        tokens: int = 0,
+        cost_usd: float = 0.0,
     ) -> None:
         entry = {
             "product_id": product_id,
@@ -37,6 +39,8 @@ class DeliveryWatcher:
             "status": status,
             "latency_ms": round(latency_ms, 2),
             "retries": retries,
+            "tokens": int(tokens),
+            "cost_usd": round(float(cost_usd), 6),
             "error": error,
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         }

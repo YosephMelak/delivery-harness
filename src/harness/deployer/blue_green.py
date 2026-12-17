@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 
 from harness.front_door.models import DeliverInput, DeliverOutput
+from harness.guardrails import is_timestamp_expired
 
 
 class DeploymentError(RuntimeError):
@@ -69,9 +70,14 @@ class BlueGreenDeployer:
             else float(os.environ.get("HARNESS_DELIVERY_TIMEOUT_SECONDS", "55.0"))
         )
         self._product_delivery_timeouts: dict[str, float] = {}
+        self._delivery_metrics: dict[tuple[str, str], dict[str, Any]] = {}
         self._active_slots: dict[str, DeploymentSlot] = {}
         self._draining_slots: list[DeploymentSlot] = []
         self._lock = asyncio.Lock()
+
+    def pop_delivery_metrics(self, product_id: str, request_id: str) -> dict[str, Any]:
+        """Return and clear token/cost telemetry captured on a product delivery call."""
+        return self._delivery_metrics.pop((product_id, request_id), {})
 
     def get_active_slot(self, product_id: str) -> DeploymentSlot | None:
         return self._active_slots.get(product_id)
@@ -268,6 +274,9 @@ class BlueGreenDeployer:
                 )
             resp.raise_for_status()
             data: dict[str, Any] = resp.json()
+            usage = data.get("usage")
+            if isinstance(usage, dict):
+                self._delivery_metrics[(delivery.product_id, delivery.request_id)] = usage
             return DeliverOutput(
                 request_id=delivery.request_id,
                 status=data.get("status", "handled"),
@@ -284,6 +293,45 @@ class BlueGreenDeployer:
         finally:
             async with self._lock:
                 slot.in_flight = max(0, slot.in_flight - 1)
+
+    async def recover_live_slots(self, store: Any) -> int:
+        """Re-spawn active live product subprocesses persisted in FrontDoorStore on restart."""
+        if not hasattr(store, "list_live_deployments"):
+            return 0
+        recovered = 0
+        for rec in store.list_live_deployments():
+            pid = str(rec.get("product_id") or "")
+            if not pid or pid in self._active_slots:
+                continue
+            world = rec.get("world") or {}
+            if is_timestamp_expired(world.get("expires_at")):
+                continue
+            mcp_url = str(world.get("mcp_url") or "")
+            app_token = str(world.get("app_token") or "")
+            repo_dir = self.workdir / "products" / pid
+            if not mcp_url or not app_token or not (repo_dir / "app.py").is_file():
+                continue
+            version = str(rec.get("release") or "v1")
+            if version.startswith("{"):
+                try:
+                    import json as _json
+                    parsed = _json.loads(version)
+                    version = str(parsed.get("version") or "v1")
+                except Exception:
+                    version = "v1"
+            try:
+                await self.deploy_and_switch(
+                    product_id=pid,
+                    version=version,
+                    commit_sha="recovered",
+                    repo_dir=repo_dir,
+                    world_mcp_url=mcp_url,
+                    app_token=app_token,
+                )
+                recovered += 1
+            except Exception as exc:  # noqa: BLE001
+                print(f"[DEPLOY] Failed to recover live slot for {pid}: {exc!r}", flush=True)
+        return recovered
 
     async def shutdown_all(self) -> None:
         """Stop all active and draining product subprocesses cleanly."""

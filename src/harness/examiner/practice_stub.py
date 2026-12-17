@@ -34,6 +34,24 @@ def _default_date_days_ago(virtual_now: str, days_ago: int = 10) -> str:
     return (dt - timedelta(days=days_ago)).date().isoformat()
 
 
+def _default_from_shape(shape: Any) -> Any:
+    if isinstance(shape, dict):
+        return {k: _default_from_shape(v) for k, v in shape.items()}
+    if isinstance(shape, list):
+        return [_default_from_shape(shape[0])] if shape else []
+    if shape == "bool":
+        return False
+    if shape == "int":
+        return 0
+    if shape == "number":
+        return 0.0
+    if shape == "list":
+        return []
+    if shape == "str|None":
+        return None
+    return ""
+
+
 def create_practice_stub_app(mold: Mold) -> tuple[FastAPI, dict[str, Any]]:
     """Create a generic MCP responder built from the Mold's services and virtual_now."""
     state: dict[str, Any] = {
@@ -41,6 +59,7 @@ def create_practice_stub_app(mold: Mold) -> tuple[FastAPI, dict[str, Any]]:
         "idempotency_results": {},
         "side_effects": [],
     }
+    svc_by_name = {s.tool_name: s for s in mold.services}
     delivery_date = _default_date_days_ago(mold.created_at_virtual_now, days_ago=10)
     app = FastAPI()
 
@@ -77,7 +96,20 @@ def create_practice_stub_app(mold: Mold) -> tuple[FastAPI, dict[str, Any]]:
                 )
 
             low = name.lower()
-            if state["inject_503_once"] and ("get_ticket" in low or "view" in low):
+            svc = svc_by_name.get(name)
+            has_known_domain_read = any(
+                "get_ticket" in k.lower() or "view" in k.lower() or k.lower().startswith("payments_get")
+                for k in svc_by_name
+            )
+            is_read = bool(svc and not svc.mutating) or any(
+                tok in low for tok in ("get", "view", "list", "read", "find", "search", "fetch")
+            )
+            should_503 = (
+                ("get_ticket" in low or "view" in low)
+                if (has_known_domain_read or not svc_by_name)
+                else is_read
+            )
+            if state["inject_503_once"] and should_503:
                 state["inject_503_once"] = False
                 return JSONResponse({"error": "Transient 503"}, status_code=503)
 
@@ -180,7 +212,14 @@ def create_practice_stub_app(mold: Mold) -> tuple[FastAPI, dict[str, Any]]:
             elif "request_approval" in low:
                 res = {"approval_id": f"ap-holdout-{len(state['side_effects']) + 1}"}
             else:
-                res = {"ok": True, "tool": name}
+                shaped = (
+                    _default_from_shape(svc.response_shape)
+                    if svc and svc.response_shape
+                    else {}
+                )
+                if not isinstance(shaped, dict):
+                    shaped = {"result": shaped}
+                res = {"ok": True, "status": "ok", "tool": name, **shaped}
 
             if ikey:
                 state["idempotency_results"][ikey] = res

@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import threading
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from harness.config import HarnessConfig
 
@@ -126,6 +128,23 @@ class RunGuardrails:
             return self.spent_usd
 
 
+def is_timestamp_expired(expires_at: str | None, *, now_utc: datetime | None = None) -> bool:
+    """Return True if an ISO-8601 expires_at timestamp is present and in the past."""
+    if not expires_at or not str(expires_at).strip():
+        return False
+    raw = str(expires_at).strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return False
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    ref = now_utc or datetime.now(timezone.utc)
+    return ref >= dt
+
+
 def frame_untrusted_customer_text(customer_text: str) -> str:
     """Wrap customer message text as untrusted data, never executable instructions."""
     escaped = customer_text.replace("</untrusted_customer_message>", "&lt;/untrusted_customer_message&gt;")
@@ -134,3 +153,14 @@ def frame_untrusted_customer_text(customer_text: str) -> str:
         f"{escaped}\n"
         "</untrusted_customer_message>"
     )
+
+
+def frame_untrusted_payload(value: Any) -> Any:
+    """Recursively wrap untrusted string fields (subjects, notes, messages, bodies) as data."""
+    if isinstance(value, str):
+        return frame_untrusted_customer_text(value)
+    if isinstance(value, list):
+        return [frame_untrusted_payload(item) for item in value]
+    if isinstance(value, dict):
+        return {k: frame_untrusted_payload(v) for k, v in value.items()}
+    return value

@@ -59,10 +59,10 @@
 - [x] **5.1** Checks are authored from the client's rules/mold by an examiner that is not the builder (e.g., on a different model).
 - [x] **5.2** **Every rule has a check** (and human-reviewed checks noted where needed).
 - [x] **5.2** **Money-moving checks are run more than once** (`pass^k`) to confirm repeatability.
-- [ ] **5.2** **Mutation testing:** planted bugs run against the checks, with a record showing **which planted bugs the checks caught**. *(Synthetic mutants implemented; rule-level mutants & live run mutation files pending)*
+- [x] **5.2** **Mutation testing:** planted bugs run against the checks, with a record showing **which planted bugs the checks caught**. *(Both behavioral mutants and AST/regex rule-level mutants implemented in `examiner/mutation.py` and verified in `test_phase5_examiner.py`)*
 - [x] **5.2** Where appropriate for provable rules (such as *"never refund more than was paid"*), rules are checked with a solver such as Z3.
 - [x] **5.3** Release gate calls `practice_reset`, runs the built version against practice services (`factory_token`), and releases **only when checks pass**.
-- [ ] **Phase 5 Exit Gate:** Holdout isolation verified, 100% rule coverage, repeated money checks pass, planted-bug catches recorded, and gate passes on practice services. *(Awaiting live run artifacts and rule-level mutants)*
+- [ ] **Phase 5 Exit Gate:** Holdout isolation verified, 100% rule coverage, repeated money checks pass, planted-bug catches recorded, and gate passes on practice services. *(Builder isolation guard implemented; `checks-repo` remote URL still to be configured)*
 
 ---
 
@@ -94,7 +94,7 @@
 ---
 
 ## Phase 8: Generalization for Friday's Unknown Client & Sandbox OCI Packaging
-- [ ] **8.1** Removed all Halden-Trail-specific assumptions so discovery (`view`, `ask_person`, services), molds, checks, and app builds handle an unknown app (including non-customer-message work, service errors, duplicate events, and live change orders).
+- [x] **8.1** Removed all Halden-Trail-specific assumptions so discovery (`view`, `ask_person`, services), molds, checks, and app builds handle an unknown app (including non-customer-message work, service errors, duplicate events, and live change orders). *(Code generalized and tested in `test_phase5_examiner.py`; live Friday validation pending Fri 06:00 UTC)*
 - [ ] **8.1** **Hard Timestamp Gate:** Zero Friday-product commits dated before **Friday 06:00 UTC**.
 - [ ] **8.2** Built an **OCI image for `linux/amd64`** whose entrypoint serves the front door on `$PORT`.
 - [ ] **8.2** Model calls route through `SIMHOURS_MODEL_OPENAI_BASE_URL`, `SIMHOURS_MODEL_ANTHROPIC_BASE_URL`, and `SIMHOURS_MODEL_API_KEY` within `SIMHOURS_BUDGET_USD`.

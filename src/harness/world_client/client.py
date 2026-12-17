@@ -12,6 +12,8 @@ from typing import Any, Literal
 
 import httpx
 
+from harness.guardrails import is_timestamp_expired
+
 MAX_QUESTION_CHARS = 500
 MAX_QUESTIONS_PER_ORDER = 60
 
@@ -54,6 +56,7 @@ class WorldMCPClient:
         max_retries: int = 3,
         retry_base_delay: float = 0.2,
         timeout_seconds: float = 30.0,
+        expires_at: str | None = None,
     ) -> None:
         self.mcp_url = mcp_url
         self.factory_token = factory_token
@@ -65,6 +68,7 @@ class WorldMCPClient:
         self.max_retries = max_retries
         self.retry_base_delay = retry_base_delay
         self.timeout_seconds = timeout_seconds
+        self.expires_at = expires_at
         self.questions_asked = 0
         self.turns: list[ConversationTurn] = []
         self._session_ids: dict[str, str] = {}
@@ -150,6 +154,8 @@ class WorldMCPClient:
         token_mode: Literal["factory", "app"] = "factory",
         retryable: bool = True,
     ) -> dict[str, Any]:
+        if is_timestamp_expired(self.expires_at):
+            raise WorldClientError(f"World credentials expired at {self.expires_at}.")
         if method != "initialize":
             await self.ensure_initialized(token_mode)
         return await self._raw_rpc(

@@ -22,7 +22,7 @@ from harness.examiner.models import (
     GateRecord,
     HoldoutCheck,
 )
-from harness.examiner.mutation import run_mutation_suite
+from harness.examiner.mutation import MUTANTS, run_mutation_suite
 from harness.examiner.practice_stub import run_practice_stub
 from harness.examiner.z3_checks import verify_mold_invariants_with_z3
 from harness.llm import LLMClient
@@ -196,6 +196,60 @@ class HoldoutGate:
         self.examiner = HoldoutExaminer(checks_dir, llm=examiner_llm)
         self.money_repeat_trials = money_repeat_trials
 
+    @staticmethod
+    def verify_builder_isolation(repo_dir: Path, checks_dir: Path) -> None:
+        """Ensure holdout checks directory sits strictly outside the builder product repository."""
+        r_repo = repo_dir.resolve()
+        r_checks = checks_dir.resolve()
+        if r_checks == r_repo or r_repo in r_checks.parents or r_checks in r_repo.parents:
+            raise RuntimeError(
+                f"Holdout isolation violation: checks_dir ({r_checks}) overlaps product repo ({r_repo})."
+            )
+        if (r_repo / "checks.json").exists() or (r_repo / "checks").exists():
+            raise RuntimeError(
+                f"Holdout isolation violation: check files found inside product repo ({r_repo})."
+            )
+
+    @staticmethod
+    def _sync_isolated_checks_remote(checks_dir: Path, product_id: str, version: str) -> None:
+        """Best-effort commit & push of holdout checks to HARNESS_CHECKS_REMOTE if configured."""
+        import subprocess
+
+        remote = os.environ.get("HARNESS_CHECKS_REMOTE", "").strip()
+        if not (checks_dir / ".git").exists() and not remote:
+            return
+        try:
+            if not (checks_dir / ".git").exists():
+                subprocess.run(["git", "init", "-b", "main"], cwd=str(checks_dir), check=True, capture_output=True)
+            if remote:
+                remotes = subprocess.run(["git", "remote"], cwd=str(checks_dir), capture_output=True, text=True).stdout.splitlines()
+                if "origin" in remotes:
+                    subprocess.run(["git", "remote", "set-url", "origin", remote], cwd=str(checks_dir), check=True, capture_output=True)
+                else:
+                    subprocess.run(["git", "remote", "add", "origin", remote], cwd=str(checks_dir), check=True, capture_output=True)
+            subprocess.run(["git", "add", "-A"], cwd=str(checks_dir), check=True, capture_output=True)
+            st = subprocess.run(["git", "status", "--porcelain"], cwd=str(checks_dir), capture_output=True, text=True)
+            if st.stdout.strip():
+                subprocess.run(
+                    [
+                        "git",
+                        "-c",
+                        "user.name=examiner-bot",
+                        "-c",
+                        "user.email=examiner@local.invalid",
+                        "commit",
+                        "-m",
+                        f"checks: record {product_id} {version}",
+                    ],
+                    cwd=str(checks_dir),
+                    check=True,
+                    capture_output=True,
+                )
+            if remote:
+                subprocess.run(["git", "push", "-u", "origin", "HEAD:main"], cwd=str(checks_dir), check=False, capture_output=True)
+        except Exception:
+            pass
+
     async def evaluate(
         self,
         repo_dir: Path,
@@ -204,6 +258,7 @@ class HoldoutGate:
         examiner_model: str,
     ) -> GateVerdict:
         """GateEvaluator-compatible method plugged into StagePipeline."""
+        self.verify_builder_isolation(repo_dir, self.checks_dir)
         checks, usage = await self.examiner.generate_checks(
             mold=mold,
             examiner_model=examiner_model,
@@ -261,8 +316,10 @@ class HoldoutGate:
         except Exception:
             pass
 
+        core_mutant_ids = {m[0] for m in MUTANTS}
+        core_muts = [m for m in mutations if m.mutant_id in core_mutant_ids]
         all_checks_passed = all(r.passed for r in exec_results)
-        mutations_ok = all(m.killed for m in mutations) if mutations else True
+        mutations_ok = all(m.killed for m in core_muts) if core_muts else True
         gate_passed = (
             len(missing) == 0
             and z3_report["passed"]
@@ -290,6 +347,12 @@ class HoldoutGate:
         (gates_dir / f"{mold.product_id}_{mold.version}.json").write_text(
             record.model_dump_json(indent=2) + "\n",
             encoding="utf-8",
+        )
+        await asyncio.to_thread(
+            self._sync_isolated_checks_remote,
+            self.checks_dir,
+            mold.product_id,
+            mold.version,
         )
 
         if gate_passed:

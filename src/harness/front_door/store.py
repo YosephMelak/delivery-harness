@@ -315,6 +315,19 @@ class FrontDoorStore:
             ).fetchone()
             return str(row2["product_id"]) if row2 is not None else ""
 
+    def get_latest_product_id(self) -> str:
+        """Return the most recently registered product_id (fallback for single-run relay webhooks)."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT product_id FROM product_runs ORDER BY updated_at_utc DESC LIMIT 1"
+            ).fetchone()
+            if row is not None:
+                return str(row["product_id"])
+            row2 = conn.execute(
+                "SELECT product_id FROM orders ORDER BY updated_at_utc DESC LIMIT 1"
+            ).fetchone()
+            return str(row2["product_id"]) if row2 is not None else ""
+
     def get_cached_delivery(
         self, product_id: str, request_id: str
     ) -> DeliverOutput | None:

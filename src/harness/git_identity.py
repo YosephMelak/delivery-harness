@@ -345,20 +345,36 @@ class HarnessGitManager:
         if "origin" not in remotes:
             return
         token = None if self.identity.simhours_git_remote else self._get_github_token()
-        if token:
-            basic = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
-            self._run_git(
-                repo_dir,
-                [
-                    "-c",
-                    "credential.helper=",
-                    "-c",
-                    f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}",
-                    "push",
-                    "-u",
-                    "origin",
-                    f"HEAD:{branch}",
-                ],
-            )
-        else:
-            self._run_git(repo_dir, ["push", "-u", "origin", f"HEAD:{branch}"])
+        last_exc: GitIdentityError | None = None
+        for attempt in range(3):
+            extra_opts: list[str] = []
+            if attempt >= 1:
+                extra_opts.extend(["-c", "http.version=HTTP/1.1"])
+            if attempt >= 2:
+                extra_opts.extend(["-c", "http.sslBackend=openssl"])
+            try:
+                if token:
+                    basic = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+                    self._run_git(
+                        repo_dir,
+                        [
+                            "-c",
+                            "credential.helper=",
+                            "-c",
+                            f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}",
+                            *extra_opts,
+                            "push",
+                            "-u",
+                            "origin",
+                            f"HEAD:{branch}",
+                        ],
+                    )
+                else:
+                    self._run_git(repo_dir, [*extra_opts, "push", "-u", "origin", f"HEAD:{branch}"])
+                return
+            except GitIdentityError as exc:
+                last_exc = exc
+                if attempt < 2:
+                    time.sleep(1.0 * (attempt + 1))
+        if last_exc is not None:
+            raise last_exc

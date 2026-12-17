@@ -60,7 +60,11 @@ class SimHoursRelayWorker:
             )
             self._client = httpx.AsyncClient(
                 timeout=httpx.Timeout(connect=10.0, read=float(self.wait_s + 20), write=10.0, pool=10.0),
-                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+                limits=httpx.Limits(
+                    max_connections=16,
+                    max_keepalive_connections=8,
+                    keepalive_expiry=60.0,
+                ),
                 transport=transport,
             )
         return self._client
@@ -234,13 +238,25 @@ class SimHoursRelayWorker:
                 body = json.loads(body)
             if not body and ("type" in msg or "data" in msg):
                 body = msg
+            data_obj = body.get("data") if isinstance(body.get("data"), dict) else {}
             wh_id = str(msg.get("webhook_id") or msg.get("message_id") or uuid.uuid4())
             product_id = str(
                 msg.get("product_id")
                 or body.get("product_id")
-                or (body.get("data") or {}).get("product_id")
+                or data_obj.get("product_id")
                 or ""
             )
+            if not product_id:
+                run_id = str(
+                    msg.get("run_id")
+                    or body.get("run_id")
+                    or data_obj.get("run_id")
+                    or ""
+                )
+                if run_id:
+                    product_id = self.service.store.get_product_id_for_run(run_id)
+                if not product_id:
+                    product_id = self.service.store.get_latest_product_id()
             out = await self.service.handle_webhook_event(
                 product_id=product_id,
                 webhook_id=wh_id,
@@ -275,16 +291,15 @@ class SimHoursRelayWorker:
                     message_id = msg.get("message_id") or msg.get("id")
                     if not message_id:
                         continue
+                    t0 = time.monotonic()
                     print(
                         f"[RELAY w{worker_id}] received id={message_id} kind={msg.get('kind')} tool={msg.get('tool')}",
                         flush=True,
                     )
-                    await self._relay_call(
-                        "endpoint_inbox_ack",
-                        {"message_id": message_id},
-                        wall_timeout=10.0,
+                    ack_task = asyncio.create_task(self._ack_message(str(message_id)))
+                    asyncio.create_task(
+                        self._handle_and_reply(str(message_id), msg, ack_task=ack_task, started_at=t0)
                     )
-                    asyncio.create_task(self._handle_and_reply(str(message_id), msg))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -309,29 +324,65 @@ class SimHoursRelayWorker:
             if self._client is not None and not self._client.is_closed:
                 await self._client.aclose()
 
-    async def _handle_and_reply(self, message_id: str, msg: dict[str, Any]) -> None:
+    async def _ack_message(self, message_id: str) -> None:
+        try:
+            await self._relay_call(
+                "endpoint_inbox_ack",
+                {"message_id": message_id},
+                wall_timeout=10.0,
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"[RELAY] ack failed id={message_id}: {exc!r}", flush=True)
+
+    async def _handle_and_reply(
+        self,
+        message_id: str,
+        msg: dict[str, Any],
+        *,
+        ack_task: asyncio.Task[None] | None = None,
+        started_at: float | None = None,
+    ) -> None:
+        t0 = started_at if started_at is not None else time.monotonic()
         try:
             output = await self.process_one_message(msg)
             encoded = json.dumps(output).encode("utf-8")
             if len(encoded) > MAX_RELAY_OUTPUT_BYTES:
                 if isinstance(output, dict) and isinstance(output.get("summary"), str):
                     output["summary"] = output["summary"][:500]
-            reply_res = await self._relay_call(
-                "endpoint_reply",
-                {"message_id": message_id, "output": output},
-                wall_timeout=15.0,
-            )
+            if ack_task is not None and str(msg.get("kind") or "") not in {"health", "probe"}:
+                await ack_task
+            try:
+                reply_res = await self._relay_call(
+                    "endpoint_reply",
+                    {"message_id": message_id, "output": output},
+                    wall_timeout=15.0,
+                )
+            except Exception:
+                if ack_task is not None and not ack_task.done():
+                    await ack_task
+                reply_res = await self._relay_call(
+                    "endpoint_reply",
+                    {"message_id": message_id, "output": output},
+                    wall_timeout=15.0,
+                )
+            dt_ms = int((time.monotonic() - t0) * 1000)
             print(
-                f"[RELAY] replied id={message_id} status={reply_res.get('status')}",
+                f"[RELAY] replied id={message_id} status={reply_res.get('status')} dt_ms={dt_ms}",
                 flush=True,
             )
         except Exception as exc:  # noqa: BLE001
             print(f"[RELAY] handler failed id={message_id}: {exc!r}", flush=True)
-            await self._relay_call(
-                "endpoint_reply",
-                {
-                    "message_id": message_id,
-                    "error": {"code": "tool_error", "message": str(exc)[:1000]},
-                },
-                wall_timeout=15.0,
-            )
+            try:
+                await self._relay_call(
+                    "endpoint_reply",
+                    {
+                        "message_id": message_id,
+                        "error": {"code": "tool_error", "message": str(exc)[:1000]},
+                    },
+                    wall_timeout=15.0,
+                )
+            except Exception as reply_exc:  # noqa: BLE001
+                print(
+                    f"[RELAY] failed to send error reply for id={message_id}: {reply_exc!r}",
+                    flush=True,
+                )

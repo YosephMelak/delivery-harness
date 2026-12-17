@@ -337,7 +337,16 @@ class StagePipeline:
             )
 
         if self.push_remote:
-            await asyncio.to_thread(self.git_manager.push_branch, repo_dir)
+            try:
+                await asyncio.to_thread(self.git_manager.push_branch, repo_dir)
+            except Exception as push_exc:  # noqa: BLE001
+                if repo_url.startswith(("http://", "https://")):
+                    print(
+                        f"[PIPELINE] WARN remote push failed (continuing deploy/release): {type(push_exc).__name__}",
+                        flush=True,
+                    )
+                else:
+                    raise
 
         self.ledger.record_release(
             product=product_id,

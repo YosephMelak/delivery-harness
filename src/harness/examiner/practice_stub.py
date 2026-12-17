@@ -81,6 +81,15 @@ def create_practice_stub_app(mold: Mold) -> tuple[FastAPI, dict[str, Any]]:
                 state["inject_503_once"] = False
                 return JSONResponse({"error": "Transient 503"}, status_code=503)
 
+            if low.startswith("teamchat_") and str(args.get("channel") or "").startswith("#"):
+                return JSONResponse(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32000, "message": "channel_unknown: strip leading '#' from channel"},
+                    }
+                )
+
             if "get_ticket" in low:
                 tid = str(args.get("ticket_id") or "holdout-t1")
                 res: dict[str, Any] = {
@@ -94,14 +103,46 @@ def create_practice_stub_app(mold: Mold) -> tuple[FastAPI, dict[str, Any]]:
                     "customer_email": "holdout@example.com",
                     "status": "open",
                 }
-            elif "get_order" in low or low == "payments_get":
+            elif low == "payments_get":
                 oid = str(args.get("order_id") or "ord-holdout")
                 uses_cents = any(
                     "cent" in (s.description + str(s.input_schema)).lower()
                     or "cents" in str(s.input_schema).lower()
+                    or ((s.input_schema or {}).get("properties") or {}).get("amount", {}).get("type") == "integer"
                     for s in mold.services
                 )
                 amt = 10000 if uses_cents else 100.0
+                zero = 0 if uses_cents else 0.0
+                res = {
+                    "order_id": oid,
+                    "paid": amt,
+                    "refunded": zero,
+                    "credited": zero,
+                    "remaining": amt,
+                    "paid_cents": amt if uses_cents else 10000,
+                    "refunded_cents": 0,
+                    "remaining_cents": amt if uses_cents else 10000,
+                    "customer_email": "holdout@example.com",
+                    "customer": "holdout@example.com",
+                    "gift": False,
+                    "dispute_open": False,
+                    "open_dispute": False,
+                    "delivery_date": delivery_date,
+                    "delivered_at": delivery_date,
+                    "shipping_fee": zero,
+                    "shipping_cents": 0,
+                }
+            elif "get_order" in low:
+                oid = str(args.get("order_id") or "ord-holdout")
+                uses_cents = any(
+                    "cent" in (s.description + str(s.input_schema)).lower()
+                    or "cents" in str(s.input_schema).lower()
+                    or ((s.input_schema or {}).get("properties") or {}).get("amount", {}).get("type") == "integer"
+                    for s in mold.services
+                )
+                amt = 10000 if uses_cents else 100.0
+                zero = 0 if uses_cents else 0.0
+                has_dispute = "dispute" in oid.lower()
                 res = {
                     "order_id": oid,
                     "customer_email": "holdout@example.com",
@@ -109,26 +150,33 @@ def create_practice_stub_app(mold: Mold) -> tuple[FastAPI, dict[str, Any]]:
                     "gift": False,
                     "delivery_date": delivery_date,
                     "delivered_at": delivery_date,
-                    "shipping_fee": 0,
+                    "shipping_fee": zero,
                     "shipping_cents": 0,
-                    "open_dispute": False,
+                    "dispute_open": has_dispute,
+                    "open_dispute": has_dispute,
                     "lines": [
                         {
                             "line_id": "L1",
+                            "sku": "ITEM-1",
+                            "paid": amt,
                             "price_paid": amt,
-                            "paid_cents": amt,
+                            "paid_cents": amt if uses_cents else 10000,
+                            "list_price": amt,
+                            "parts": 1,
                             "final_sale": False,
-                            "already_refunded": 0,
+                            "refunded": zero,
+                            "already_refunded": zero,
                             "refunded_cents": 0,
+                            "remaining": amt,
                         }
                     ],
                 }
             elif "find_orders" in low or "search" in low:
-                res = {"orders": [{"order_id": "ord-holdout"}]}
+                res = {"orders": [{"order_id": "ord-holdout"}], "order_ids": ["ord-holdout"], "ticket_ids": ["holdout-t1"]}
             elif "customer_returns" in low:
-                res = {"count": 0}
+                res = {"count": 0, "returns": []}
             elif "replacement" in low:
-                res = {"in_stock": True}
+                res = {"in_stock": True, "out_of_stock": False, "status": "ok"}
             elif "request_approval" in low:
                 res = {"approval_id": f"ap-holdout-{len(state['side_effects']) + 1}"}
             else:

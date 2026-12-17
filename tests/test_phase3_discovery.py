@@ -495,3 +495,220 @@ async def test_world_client_handles_mcp_session_and_sse_and_change_mold(
     assert "sess-xyz" in seen_sessions
     assert len(v2.rules) >= 3
     assert any("CHANGE_V2" in r.id for r in v2.rules)
+
+
+@pytest.mark.anyio
+async def test_discovery_multi_wave_deflection_rerouting_and_llm_fast_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from harness.config import ModelEndpointConfig
+    from harness.guardrails import RunGuardrails
+    from harness.llm import GatewayLLMClient
+
+    # 1) Verify _extract_personas & _infer_response_shape align with Sim Hours factory-contract
+    personas = DiscoveryEngine._extract_personas(
+        {
+            "personas": [
+                {
+                    "id": "sam",
+                    "display_name": "Sam Okoro",
+                    "role": "IT",
+                    "ask_about": "systems, errors, approvals, retries",
+                    "suggested_questions": ["How do 503 retries work?"],
+                },
+                {
+                    "id": "ivy",
+                    "display_name": "Ivy Chen",
+                    "role": "Support lead",
+                    "ask_about": "rules, reply style",
+                    "suggested_questions": ["What reply sign-off is required?"],
+                },
+            ]
+        }
+    )
+    assert personas[0]["ask_about"] == "systems, errors, approvals, retries"
+    assert personas[0]["display_name"] == "Sam Okoro"
+    assert personas[0]["suggested_questions"] == ["How do 503 retries work?"]
+
+    order_shape = DiscoveryEngine._infer_response_shape({"name": "payments_get_order"})
+    assert "dispute_open" in order_shape
+    assert "parts" in order_shape["lines"][0]
+    assert "list_price" in order_shape["lines"][0]
+    assert "paid" in order_shape["lines"][0]
+
+    # 2) Verify multi-wave discovery captures suggested_questions + Wave 2 + Wave 3 when gaps exist
+    asked_log: list[tuple[str, str]] = []
+    app = FastAPI()
+
+    @app.post("/mcp")
+    async def world_multi(request: Request) -> JSONResponse:
+        body = await request.json()
+        req_id = body.get("id")
+        method = body.get("method")
+        params = body.get("params") or {}
+        if method == "tools/list":
+            return JSONResponse(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "tools": [
+                            {"name": "view", "description": "v"},
+                            {"name": "ask_person", "description": "a"},
+                            {"name": "payments_get_order", "description": "get order"},
+                            {"name": "payments_replacement", "description": "replace"},
+                        ]
+                    },
+                }
+            )
+        if method == "tools/call":
+            name = params.get("name")
+            args = params.get("arguments") or {}
+            if name == "view":
+                return JSONResponse(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "structuredContent": {
+                                "virtual_now": "2026-12-14T10:00:00Z",
+                                "personas": [
+                                    {
+                                        "id": "sam",
+                                        "role": "IT",
+                                        "ask_about": "errors, retries",
+                                        "suggested_questions": ["What errors happen?"],
+                                    },
+                                    {
+                                        "id": "ivy",
+                                        "role": "Support",
+                                        "ask_about": "policy",
+                                        "suggested_questions": ["What is the reply style?"],
+                                    },
+                                ],
+                            }
+                        },
+                    }
+                )
+            if name == "ask_person":
+                pid = args["persona_id"]
+                q = args["question"]
+                asked_log.append((pid, q))
+                if pid == "sam" and "return window" in q.lower():
+                    ans = "Ask me about our systems, errors, approvals or retries."
+                else:
+                    ans = f"Specific answer from {pid} for {q[:40]}"
+                return JSONResponse(
+                    {"jsonrpc": "2.0", "id": req_id, "result": {"structuredContent": {"answer": ans}}}
+                )
+        return JSONResponse({"jsonrpc": "2.0", "id": req_id, "result": {}})
+
+    _patch_httpx_for_asgi(monkeypatch, app)
+
+    class _MultiWaveLLM:
+        def __init__(self) -> None:
+            self.followup_prompts: list[dict[str, Any]] = []
+            self.wave = 0
+
+        async def complete(self, *, system_prompt: str, user_prompt: str, **kwargs: Any) -> LLMResponse:
+            if "Generate concise, high-signal questions" in system_prompt:
+                data = {
+                    "questions": [
+                        {"persona_id": "sam", "question": "What is the return window?"},
+                        {"persona_id": "ivy", "question": "What are R1-R12 rules?"},
+                    ]
+                }
+            elif "follow-up questions" in system_prompt:
+                self.wave += 1
+                parsed_up = json.loads(user_prompt)
+                self.followup_prompts.append(parsed_up)
+                if self.wave == 1:
+                    data = {
+                        "questions": [
+                            {"persona_id": "ivy", "question": "What is the exact return window day 30 vs 31?"},
+                            {"persona_id": "sam", "question": "What channel format does teamchat use?"},
+                            {"persona_id": "sam", "question": "How do duplicate approval.decided events behave?"},
+                        ]
+                    }
+                else:
+                    data = {
+                        "questions": [
+                            {"persona_id": "ivy", "question": "How are kit parts prorated?"}
+                        ]
+                    }
+            else:
+                data = _FakeDiscoveryLLM()
+                return await data.complete(system_prompt=system_prompt, user_prompt=user_prompt)
+            return LLMResponse(
+                text=json.dumps(data),
+                model="fake",
+                prompt_tokens=10,
+                completion_tokens=10,
+                cost_usd=0.0,
+                duration_ms=1.0,
+            )
+
+    llm = _MultiWaveLLM()
+    world = WorldMCPClient(
+        mcp_url="http://mock-multi/mcp",
+        factory_token="ft",
+        app_token="at",
+        conversations_dir=tmp_path / "conversations",
+        order_id="ord-mw",
+        run_id="run-mw",
+        product_id="p-mw",
+    )
+    engine = DiscoveryEngine(llm=llm)
+    mold = await engine.discover_and_build_mold(
+        world=world,
+        product_id="p-mw",
+        version="v1",
+        order_id="ord-mw",
+        run_id="run-mw",
+        client_name="Test",
+        request_text="Build returns desk.",
+        virtual_now="2026-12-14T10:00:00Z",
+    )
+    assert len(world.turns) == 8  # 2 suggested + 2 initial + 3 wave2 + 1 wave3
+    assert len(llm.followup_prompts) == 2
+    assert len(llm.followup_prompts[0]["deflections"]) == 1
+    assert llm.followup_prompts[0]["deflections"][0]["persona_id"] == "sam"
+    get_order_svc = next(s for s in mold.services if s.tool_name == "payments_get_order")
+    assert "dispute_open" in get_order_svc.response_shape
+
+    # 3) Verify GatewayLLMClient switches immediately to fallback when 429 retry-after > 8s
+    monkeypatch.setenv("HARNESS_FALLBACK_OPENAI_BASE_URL", "https://fallback.local/v1")
+    monkeypatch.setenv("HARNESS_FALLBACK_API_KEY", "fb-key")
+    monkeypatch.setenv("HARNESS_FALLBACK_MODEL", "fb-model")
+
+    called_urls: list[str] = []
+    @app.post("/primary/v1/chat/completions")
+    async def primary_llm() -> JSONResponse:
+        called_urls.append("primary")
+        return JSONResponse({"error": "rate limit"}, status_code=429, headers={"retry-after": "30"})
+
+    @app.post("/fallback/v1/chat/completions")
+    async def fallback_llm() -> JSONResponse:
+        called_urls.append("fallback")
+        return JSONResponse(
+            {
+                "model": "fb-model",
+                "choices": [{"message": {"content": '{"ok": true}'}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 5},
+            }
+        )
+
+    gw = GatewayLLMClient(
+        ModelEndpointConfig(
+            openai_base_url="http://mock-llm/primary/v1",
+            anthropic_base_url=None,
+            api_key="p-key",
+            budget_usd=5.0,
+            default_model="p-model",
+        ),
+        RunGuardrails(run_id="run-llm", budget_usd=5.0, workdir=tmp_path),
+    )
+    monkeypatch.setenv("HARNESS_FALLBACK_OPENAI_BASE_URL", "http://mock-llm/fallback/v1")
+    r = await gw.complete(system_prompt="hi", user_prompt="hello")
+    assert r.model == "fb-model"
+    assert called_urls == ["primary", "fallback"]

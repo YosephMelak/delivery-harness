@@ -49,12 +49,16 @@ class BlueGreenDeployer:
         workdir: Path,
         health_timeout_seconds: float = 20.0,
         drain_timeout_seconds: float = 15.0,
-        delivery_timeout_seconds: float = 100.0,
+        delivery_timeout_seconds: float | None = None,
     ) -> None:
         self.workdir = workdir
         self.health_timeout_seconds = health_timeout_seconds
         self.drain_timeout_seconds = drain_timeout_seconds
-        self.delivery_timeout_seconds = delivery_timeout_seconds
+        self.delivery_timeout_seconds = (
+            delivery_timeout_seconds
+            if delivery_timeout_seconds is not None
+            else float(os.environ.get("HARNESS_DELIVERY_TIMEOUT_SECONDS", "55.0"))
+        )
         self._active_slots: dict[str, DeploymentSlot] = {}
         self._draining_slots: list[DeploymentSlot] = []
         self._lock = asyncio.Lock()
@@ -241,7 +245,7 @@ class BlueGreenDeployer:
                 request_id=delivery.request_id,
                 status="rejected",
                 served_by_version=slot.version,
-                summary=f"Delivery error on {slot.version}: {exc}",
+                summary=f"Delivery error on {slot.version}: {type(exc).__name__}: {exc}",
             )
         finally:
             async with self._lock:

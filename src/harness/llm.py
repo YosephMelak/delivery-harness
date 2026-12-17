@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import time
 from dataclasses import dataclass
@@ -50,7 +51,7 @@ class GatewayLLMClient:
         endpoint: ModelEndpointConfig,
         guardrails: RunGuardrails,
         *,
-        timeout_seconds: float = 30.0,
+        timeout_seconds: float = 45.0,
     ) -> None:
         self.endpoint = endpoint
         self.guardrails = guardrails
@@ -145,7 +146,6 @@ class GatewayLLMClient:
                 try:
                     res = await client.post(url, headers=headers, json=body)
                 except (httpx.TimeoutException, httpx.TransportError) as exc:
-                    import os
                     fb_url = os.environ.get("HARNESS_FALLBACK_OPENAI_BASE_URL", "").strip()
                     fb_key = os.environ.get("HARNESS_FALLBACK_API_KEY", "").strip()
                     fb_model = os.environ.get("HARNESS_FALLBACK_MODEL", "").strip()
@@ -181,6 +181,10 @@ class GatewayLLMClient:
                         )
                     raise
                 if res.status_code in (404, 429, 502, 503, 504):
+                    fb_url = os.environ.get("HARNESS_FALLBACK_OPENAI_BASE_URL", "").strip()
+                    fb_key = os.environ.get("HARNESS_FALLBACK_API_KEY", "").strip()
+                    fb_model = os.environ.get("HARNESS_FALLBACK_MODEL", "").strip()
+                    has_fallback = bool(fb_url and fb_key and fb_model and base_url != fb_url)
                     if res.status_code != 404:
                         wait_s = 2.0 * (2**attempt)
                         raw_retry = res.headers.get("retry-after")
@@ -193,17 +197,14 @@ class GatewayLLMClient:
                             m = re.search(r"try again in\s+([0-9.]+)s", res.text, re.IGNORECASE)
                             if m:
                                 wait_s = float(m.group(1)) + 1.0
-                        # If daily/long quota exhausted (>90s) or retries spent, break immediately or try fallback
-                        if wait_s <= 90.0 and attempt < 2:
-                            clamped = min(max(wait_s, 1.0), 65.0)
+                        # Switch immediately to fallback if wait > 8s (or >1 retry) so build/change deadlines stay fast
+                        max_sleep = 8.0 if has_fallback else 15.0
+                        if wait_s <= max_sleep and attempt < (1 if has_fallback else 2):
+                            clamped = min(max(wait_s, 1.0), max_sleep)
                             print(f"[LLM] HTTP {res.status_code} on {model}; sleeping {clamped:.1f}s (attempt {attempt + 1})", flush=True)
                             await asyncio.sleep(clamped)
                             continue
-                    import os
-                    fb_url = os.environ.get("HARNESS_FALLBACK_OPENAI_BASE_URL", "").strip()
-                    fb_key = os.environ.get("HARNESS_FALLBACK_API_KEY", "").strip()
-                    fb_model = os.environ.get("HARNESS_FALLBACK_MODEL", "").strip()
-                    if fb_url and fb_key and fb_model and base_url != fb_url:
+                    if has_fallback:
                         print(f"[LLM] Switching from {model} (HTTP {res.status_code}) to fallback {fb_model}", flush=True)
                         return await self._call_openai(
                             base_url=fb_url,
@@ -276,7 +277,7 @@ class GatewayLLMClient:
                         m = re.search(r"try again in\s+([0-9.]+)s", res.text, re.IGNORECASE)
                         if m:
                             wait_s = float(m.group(1)) + 1.0
-                    await asyncio.sleep(min(max(wait_s, 1.0), 65.0))
+                    await asyncio.sleep(min(max(wait_s, 1.0), 15.0))
                     continue
                 res.raise_for_status()
                 data = res.json()

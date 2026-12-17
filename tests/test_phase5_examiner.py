@@ -273,3 +273,229 @@ async def test_holdout_gate_blocks_release_when_app_fails_check(
     verdict = await gate.evaluate(product_dir, mold, world, "default-reasoning")
     assert verdict.passed is False
     assert "forbidden status rejected" in verdict.summary or "expected" in verdict.summary
+
+
+def test_runtime_lib_extraction_and_escalate_only_schema_alignment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib.util
+    from harness.discovery.mold import ServiceSpec
+    from harness.orchestrator.app_generator import ESCALATE_ONLY_POLICY_PY, RUNTIME_LIB_PY
+
+    rl_path = tmp_path / "runtime_lib_s2.py"
+    rl_path.write_text(RUNTIME_LIB_PY, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("runtime_lib_s2", rl_path)
+    assert spec and spec.loader
+    rl_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rl_mod)
+
+    # 1) Regex fallback handles amounts without '$' and CKO- / HT- order IDs
+    f1 = rl_mod._regex_extract_facts("Please refund order CKO-1, 10.00.")
+    assert f1["order_id"] == "CKO-1"
+    assert f1["amount_cents"] == 1000
+
+    f2 = rl_mod._regex_extract_facts("Refund 5.00 on CKO-2 please.")
+    assert f2["order_id"] == "CKO-2"
+    assert f2["amount_cents"] == 500
+
+    f3 = rl_mod._regex_extract_facts("Order number is HT-1042, please refund $172.")
+    assert f3["order_id"] == "HT-1042"
+    assert f3["amount_cents"] == 17200
+
+    # 2) extract_untrusted_facts corrects LLM 100x dollar-vs-cents confusion
+    monkeypatch.setenv("APP_MODEL_OPENAI_BASE_URL", "https://mock-llm.local/v1")
+    monkeypatch.setenv("APP_MODEL_API_KEY", "test-key")
+    monkeypatch.setenv("APP_MODEL_NAME", "mock-fast")
+
+    class _MockLLMResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps({"order_id": "CKO-1", "amount_cents": 10})
+                        }
+                    }
+                ]
+            }
+
+    class _MockClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def post(self, *args: Any, **kwargs: Any) -> _MockLLMResp:
+            return _MockLLMResp()
+
+    monkeypatch.setattr(rl_mod.httpx, "Client", _MockClient)
+    fixed = rl_mod.extract_untrusted_facts(
+        "Please refund order CKO-1, 10.00.", {"order_id": "str", "amount_cents": "int"}
+    )
+    assert fixed["order_id"] == "CKO-1"
+    assert fixed["amount_cents"] == 1000
+
+    # 3) ESCALATE_ONLY_POLICY_PY passes strict additionalProperties=False schemas for both Halden & Contract Check
+    halden_mold = _sample_mold().model_copy(
+        update={
+            "services": [
+                ServiceSpec(
+                    tool_name="helpdesk_get_ticket",
+                    description="Get ticket",
+                    input_schema={
+                        "type": "object",
+                        "properties": {"ticket_id": {"type": "string"}},
+                        "required": ["ticket_id"],
+                        "additionalProperties": False,
+                    },
+                ),
+                ServiceSpec(
+                    tool_name="helpdesk_note",
+                    description="Note",
+                    mutating=True,
+                    requires_idempotency_key=True,
+                    input_schema={
+                        "type": "object",
+                        "properties": {
+                            "ticket_id": {"type": "string"},
+                            "text": {"type": "string"},
+                            "idempotency_key": {"type": "string"},
+                        },
+                        "required": ["ticket_id", "text", "idempotency_key"],
+                        "additionalProperties": False,
+                    },
+                ),
+                ServiceSpec(
+                    tool_name="helpdesk_reply",
+                    description="Reply",
+                    mutating=True,
+                    requires_idempotency_key=True,
+                    input_schema={
+                        "type": "object",
+                        "properties": {
+                            "ticket_id": {"type": "string"},
+                            "text": {"type": "string"},
+                            "idempotency_key": {"type": "string"},
+                        },
+                        "required": ["ticket_id", "text", "idempotency_key"],
+                        "additionalProperties": False,
+                    },
+                ),
+                ServiceSpec(
+                    tool_name="helpdesk_set_status",
+                    description="Status",
+                    mutating=True,
+                    requires_idempotency_key=True,
+                    input_schema={
+                        "type": "object",
+                        "properties": {
+                            "ticket_id": {"type": "string"},
+                            "status": {
+                                "type": "string",
+                                "enum": ["open", "waiting_on_customer", "with_person", "solved"],
+                            },
+                            "idempotency_key": {"type": "string"},
+                        },
+                        "required": ["ticket_id", "status", "idempotency_key"],
+                        "additionalProperties": False,
+                    },
+                ),
+            ]
+        }
+    )
+    assert ProductAppGenerator._smoke_test_escalate_only(ESCALATE_ONLY_POLICY_PY, halden_mold) is None
+
+    cc_mold = halden_mold.model_copy(
+        update={
+            "services": [
+                s.model_copy(
+                    update={
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {
+                                "ticket_id": {"type": "string"},
+                                "status": {
+                                    "type": "string",
+                                    "enum": ["open", "pending", "solved", "closed"],
+                                },
+                                "idempotency_key": {"type": "string"},
+                            },
+                            "required": ["ticket_id", "status", "idempotency_key"],
+                            "additionalProperties": False,
+                        }
+                    }
+                )
+                if s.tool_name == "helpdesk_set_status"
+                else s
+                for s in halden_mold.services
+                if s.tool_name != "helpdesk_note"
+            ]
+        }
+    )
+    assert ProductAppGenerator._smoke_test_escalate_only(ESCALATE_ONLY_POLICY_PY, cc_mold) is None
+
+
+def test_practice_stub_and_smoke_stub_align_live_schemas() -> None:
+    from fastapi.testclient import TestClient
+    from harness.discovery.mold import ServiceSpec
+    from harness.examiner.practice_stub import create_practice_stub_app
+
+    mold = _sample_mold().model_copy(
+        update={
+            "services": [
+                ServiceSpec(
+                    tool_name="payments_get",
+                    description="Get flat order in cents",
+                    input_schema={"type": "object", "properties": {"order_id": {"type": "string"}}, "required": ["order_id"]},
+                ),
+                ServiceSpec(
+                    tool_name="payments_get_order",
+                    description="Get multi-line order in cents",
+                    input_schema={"type": "object", "properties": {"order_id": {"type": "string"}}, "required": ["order_id"]},
+                ),
+                ServiceSpec(
+                    tool_name="payments_replacement",
+                    description="Replacement",
+                    input_schema={"type": "object", "properties": {"order_id": {"type": "string"}, "line_id": {"type": "string"}}, "required": ["order_id", "line_id"]},
+                ),
+                ServiceSpec(
+                    tool_name="teamchat_request_approval",
+                    description="Approval in cents",
+                    input_schema={"type": "object", "properties": {"channel": {"type": "string"}, "amount": {"type": "integer"}}, "required": ["channel", "amount"]},
+                ),
+            ]
+        }
+    )
+    app, _state = create_practice_stub_app(mold)
+    client = TestClient(app)
+
+    r_flat = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "payments_get", "arguments": {"order_id": "CKO-1"}}})
+    flat = r_flat.json()["result"]["structuredContent"]
+    assert "lines" not in flat
+    assert flat["paid"] == 10000 and flat["remaining"] == 10000 and flat["credited"] == 0
+
+    r_multi = client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "payments_get_order", "arguments": {"order_id": "HT-dispute-1"}}})
+    multi = r_multi.json()["result"]["structuredContent"]
+    assert multi["dispute_open"] is True and multi["open_dispute"] is True
+    assert multi["lines"][0]["list_price"] == 10000 and multi["lines"][0]["parts"] == 1
+
+    r_hash = client.post("/mcp", json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "teamchat_request_approval", "arguments": {"channel": "#refund-approvals", "amount": 30000}}})
+    assert "channel_unknown" in r_hash.json()["error"]["message"]
+
+    r_clean = client.post("/mcp", json={"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "teamchat_request_approval", "arguments": {"channel": "refund-approvals", "amount": 30000}}})
+    assert r_clean.json()["result"]["structuredContent"]["approval_id"].startswith("ap-holdout-")
+
+    smoke_stub = ProductAppGenerator._build_smoke_stub_world(mold)
+    s_flat = smoke_stub.call("payments_get", {"order_id": "CKO-1"})
+    assert "lines" not in s_flat and s_flat["paid"] == 15000
+    s_rep = smoke_stub.call("payments_replacement", {"order_id": "HT-1", "line_id": "L1"})
+    assert s_rep["out_of_stock"] is True and s_rep["in_stock"] is False
+    smoke_stub.call("teamchat_request_approval", {"channel": "#approvals", "amount": 30000})
+    assert smoke_stub.calls[-1][1]["channel"] == "approvals"

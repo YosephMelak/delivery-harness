@@ -220,3 +220,173 @@ def test_copperline_pi_route_and_model_alias_resolution(monkeypatch: pytest.Monk
     pi_router = StageRouter(policy_name="copperline-pi")
     impl = pi_router.route_for("implement")
     assert impl.harness == "copperline-pi-router"
+
+
+@pytest.mark.anyio
+async def test_codegen_self_repair_passes_previous_code_and_recovers_line_id(tmp_path: Path) -> None:
+    from harness.llm import LLMResponse
+    from harness.orchestrator.app_generator import ProductAppGenerator
+
+    class _FakeLLM:
+        def __init__(self) -> None:
+            self.prompts: list[dict[str, Any]] = []
+            self.calls = 0
+
+        async def complete(
+            self,
+            *,
+            system_prompt: str,
+            user_prompt: str,
+            model: str,
+            json_mode: bool = False,
+            temperature: float = 0.0,
+        ) -> LLMResponse:
+            self.calls += 1
+            self.prompts.append({"system": system_prompt, "user": json.loads(user_prompt)})
+            if self.calls == 1:
+                bad_code = """```python
+from typing import Any
+from runtime_lib import AppStateDB, WorldToolClient, days_since, parse_virtual_date, round_money, make_idempotency_key, frame_untrusted_text, extract_untrusted_facts
+
+def handle_delivery(*, request_id: str, kind: str, virtual_now: str, payload: dict[str, Any], mold: dict[str, Any], state_db: AppStateDB, world: WorldToolClient | None) -> tuple[str, str]:
+    if world is None:
+        return ("handled", "no world")
+    if kind == "ticket.created":
+        tid = str(payload.get("ticket_id") or "")
+        t = world.call("helpdesk_get_ticket", {"ticket_id": tid})
+        oid = str(t.get("order_id") or "")
+        order = world.call("payments_get_order", {"order_id": oid})
+        rep = world.call("payments_replacement", {"order_id": oid, "line_id": ""}, idempotency_key=make_idempotency_key(tid, "payments_replacement"))
+    return ("handled", "ok")
+```"""
+                return LLMResponse(text=bad_code, model=model, prompt_tokens=10, completion_tokens=10, cost_usd=0.001, duration_ms=10)
+
+            good_code = """```python
+from typing import Any
+from runtime_lib import AppStateDB, WorldToolClient, days_since, parse_virtual_date, round_money, make_idempotency_key, frame_untrusted_text, extract_untrusted_facts
+
+def handle_delivery(*, request_id: str, kind: str, virtual_now: str, payload: dict[str, Any], mold: dict[str, Any], state_db: AppStateDB, world: WorldToolClient | None) -> tuple[str, str]:
+    if world is None:
+        return ("handled", "no world")
+    if kind in ("refund.settled", "approval.decided") or kind.startswith("schedule."):
+        return ("handled", f"Processed {kind}")
+    if kind != "ticket.created":
+        return ("handled", f"Ignored {kind}")
+    tid = str(payload.get("ticket_id") or "")
+    t = world.call("helpdesk_get_ticket", {"ticket_id": tid})
+    oid = str(payload.get("order_id") or t.get("order_id") or "")
+    order = world.call("payments_get_order", {"order_id": oid})
+    if order.get("dispute_open") or order.get("open_dispute"):
+        world.call("helpdesk_reply", {"ticket_id": tid, "text": "Escalated open dispute [R1]."}, idempotency_key=make_idempotency_key(tid, "helpdesk_reply"))
+        world.call("helpdesk_set_status", {"ticket_id": tid, "status": "escalated"}, idempotency_key=make_idempotency_key(tid, "helpdesk_set_status"))
+        return ("handled", "Escalated dispute")
+    delivered_at = order.get("delivery_date") or order.get("delivered_at") or ""
+    if delivered_at and days_since(delivered_at, virtual_now) > 60:
+        world.call("helpdesk_reply", {"ticket_id": tid, "text": "Outside 60-day return window."}, idempotency_key=make_idempotency_key(tid, "helpdesk_reply"))
+        world.call("helpdesk_set_status", {"ticket_id": tid, "status": "closed"}, idempotency_key=make_idempotency_key(tid, "helpdesk_set_status"))
+        return ("handled", "Expired window")
+    lines = order.get("lines") or []
+    line = lines[0] if lines else {}
+    line_id = str(line.get("line_id") or "L1")
+    paid = int(line.get("paid") or line.get("paid_cents") or line.get("price_paid") or order.get("paid") or 0)
+    rep = world.call("payments_replacement", {"order_id": oid, "line_id": line_id}, idempotency_key=make_idempotency_key(tid, "payments_replacement"))
+    is_oos = (rep.get("out_of_stock") is True) or (rep.get("in_stock") is False)
+    if is_oos and paid > 0:
+        world.call("payments_refund", {"order_id": oid, "amount": paid, "reason": "R2"}, idempotency_key=make_idempotency_key(tid, "payments_refund"))
+    world.call("helpdesk_reply", {"ticket_id": tid, "text": "Processed refund [R2]."}, idempotency_key=make_idempotency_key(tid, "helpdesk_reply"))
+    world.call("helpdesk_set_status", {"ticket_id": tid, "status": "closed"}, idempotency_key=make_idempotency_key(tid, "helpdesk_set_status"))
+    return ("handled", "ok")
+```"""
+            return LLMResponse(text=good_code, model=model, prompt_tokens=10, completion_tokens=10, cost_usd=0.001, duration_ms=10)
+
+    from harness.discovery.mold import Mold, MoldGuardrails, MoldRule, ServiceSpec
+    mold = Mold(
+        product_id="halden-test",
+        version="v1",
+        order_id="ord-test",
+        run_id="run-test",
+        client_name="Halden Trail",
+        created_at_virtual_now="2026-12-14T10:00:00Z",
+        overview="Outdoor gear refund desk.",
+        rules=[
+            MoldRule(
+                id="R1",
+                title="Open dispute",
+                condition="order dispute_open is true",
+                action="reply and escalate ticket",
+                precedence=10,
+                source_citation="sam",
+                is_default=False,
+                decision_reason="Escalate open disputes.",
+            ),
+            MoldRule(
+                id="R2",
+                title="Defective replacement or refund",
+                condition="item defective",
+                action="send replacement or refund if out of stock",
+                precedence=20,
+                source_citation="sam",
+                is_default=False,
+                decision_reason="Replace defective or refund if OOS.",
+            ),
+        ],
+        services=[
+            ServiceSpec(
+                tool_name="helpdesk_get_ticket",
+                description="Get ticket",
+                input_schema={"type": "object", "properties": {"ticket_id": {"type": "string"}}, "required": ["ticket_id"]},
+            ),
+            ServiceSpec(
+                tool_name="payments_get_order",
+                description="Get order",
+                input_schema={"type": "object", "properties": {"order_id": {"type": "string"}}, "required": ["order_id"]},
+            ),
+            ServiceSpec(
+                tool_name="payments_replacement",
+                description="Send replacement",
+                input_schema={
+                    "type": "object",
+                    "properties": {"order_id": {"type": "string"}, "line_id": {"type": "string"}},
+                    "required": ["order_id", "line_id"],
+                },
+            ),
+            ServiceSpec(
+                tool_name="payments_refund",
+                description="Issue refund in cents",
+                input_schema={
+                    "type": "object",
+                    "properties": {"order_id": {"type": "string"}, "amount": {"type": "integer", "minimum": 1}, "reason": {"type": "string"}},
+                    "required": ["order_id", "amount", "reason"],
+                },
+            ),
+            ServiceSpec(
+                tool_name="helpdesk_reply",
+                description="Reply to customer",
+                input_schema={"type": "object", "properties": {"ticket_id": {"type": "string"}, "text": {"type": "string"}}, "required": ["ticket_id", "text"]},
+            ),
+            ServiceSpec(
+                tool_name="helpdesk_set_status",
+                description="Set ticket status",
+                input_schema={"type": "object", "properties": {"ticket_id": {"type": "string"}, "status": {"type": "string", "enum": ["open", "closed", "escalated"]}}, "required": ["ticket_id", "status"]},
+            ),
+        ],
+        guardrails=MoldGuardrails(
+            approval_limit=25000.0,
+            approval_limit_strictly_greater=True,
+            approval_channel="refund-approvals",
+            source_citation="tomas",
+            is_default=False,
+            decision_reason="Strict > $250 threshold.",
+        ),
+    )
+
+    fake_llm = _FakeLLM()
+    gen = ProductAppGenerator(llm=fake_llm)
+    usage = await gen.generate_implementation(repo_dir=tmp_path, mold=mold, plan_text="# Plan", model="test-model")
+    policy_text = (tmp_path / "policy.py").read_text(encoding="utf-8")
+    assert usage["prompt_tokens"] == 20
+    assert fake_llm.calls == 2
+    assert "previous_code" in fake_llm.prompts[1]["user"]
+    assert "line_id" in fake_llm.prompts[1]["user"]["repair_feedback"]
+    assert "payments_replacement" in policy_text
+    assert "payments_refund" in policy_text

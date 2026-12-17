@@ -85,30 +85,57 @@ class DiscoveryEngine:
         policy_docs = await self._fetch_policy_docs(world, scenario_tools)
 
         is_change = previous_mold is not None
-        planned = await self._plan_initial_questions(
-            request_text=request_text,
-            personas=personas,
-            scenario_tools=scenario_tools,
-            policy_docs=policy_docs,
-            previous_mold=previous_mold,
-            model=model,
-        )
-        await self._ask_batch(world, planned)
-
-        # Second wave: probe gaps, boundaries, rule precedence, duplicates, error handling
-        remaining = MAX_QUESTIONS_PER_ORDER - world.questions_asked
-        if remaining > 0 and personas and not is_change:
-            followups = await self._plan_followup_questions(
+        if is_change:
+            planned = self._deterministic_initial_questions(personas, is_change=True)
+            await self._ask_batch(world, planned)
+        else:
+            suggested = [
+                PlannedQuestion(persona_id=p["id"], question=str(sq).strip())
+                for p in personas
+                for sq in (p.get("suggested_questions") or [])
+                if str(sq).strip()
+            ]
+            planned = await self._plan_initial_questions(
                 request_text=request_text,
                 personas=personas,
                 scenario_tools=scenario_tools,
                 policy_docs=policy_docs,
-                world=world,
-                max_questions=min(remaining, 8),
                 previous_mold=previous_mold,
                 model=model,
             )
-            await self._ask_batch(world, followups)
+            await self._ask_batch(world, suggested + planned)
+
+            # Wave 2: probe gaps, deflected topics, boundaries, rule precedence, duplicates, error handling
+            remaining = MAX_QUESTIONS_PER_ORDER - world.questions_asked
+            if remaining > 0 and personas:
+                pre_w2 = world.questions_asked
+                followups = await self._plan_followup_questions(
+                    request_text=request_text,
+                    personas=personas,
+                    scenario_tools=scenario_tools,
+                    policy_docs=policy_docs,
+                    world=world,
+                    max_questions=min(remaining, 16),
+                    previous_mold=previous_mold,
+                    model=model,
+                )
+                await self._ask_batch(world, followups)
+                asked_w2 = world.questions_asked - pre_w2
+
+                # Wave 3: final targeted pass if Wave 2 uncovered substantial new/deflected threads
+                remaining_w3 = MAX_QUESTIONS_PER_ORDER - world.questions_asked
+                if asked_w2 >= 3 and remaining_w3 > 0 and world.questions_asked < 48:
+                    followups_w3 = await self._plan_followup_questions(
+                        request_text=request_text,
+                        personas=personas,
+                        scenario_tools=scenario_tools,
+                        policy_docs=policy_docs,
+                        world=world,
+                        max_questions=min(remaining_w3, 12),
+                        previous_mold=previous_mold,
+                        model=model,
+                    )
+                    await self._ask_batch(world, followups_w3)
 
         mold = await self._synthesize_mold(
             product_id=product_id,
@@ -189,7 +216,9 @@ class DiscoveryEngine:
         parsed: list[dict[str, Any]] = []
         for item in raw_personas:
             if isinstance(item, str):
-                parsed.append({"id": item, "role": "", "suggested_questions": []})
+                parsed.append(
+                    {"id": item, "display_name": item, "role": "", "ask_about": "", "suggested_questions": []}
+                )
             elif isinstance(item, dict):
                 pid = str(
                     item.get("persona_id")
@@ -197,18 +226,26 @@ class DiscoveryEngine:
                     or item.get("name")
                     or ""
                 )
+                display_name = str(item.get("display_name") or item.get("name") or pid)
+                ask_about = str(item.get("ask_about") or item.get("topics") or "")
                 role = str(
                     item.get("role")
-                    or item.get("display_name")
                     or item.get("title")
                     or item.get("description")
-                    or item.get("ask_about")
+                    or ask_about
+                    or display_name
                     or ""
                 )
                 suggested = list(item.get("suggested_questions") or [])
                 if pid:
                     parsed.append(
-                        {"id": pid, "role": role, "suggested_questions": suggested}
+                        {
+                            "id": pid,
+                            "display_name": display_name,
+                            "role": role,
+                            "ask_about": ask_about,
+                            "suggested_questions": suggested,
+                        }
                     )
         return parsed
 
@@ -227,17 +264,19 @@ class DiscoveryEngine:
                 "ticket_id": "str",
                 "order_id": "str",
                 "customer_email": "str",
-                "message": "str",
                 "text": "str",
+                "message": "str",
                 "status": "str",
                 "replies": "list",
                 "merged_into": "str|None",
+                "ticket": {"id": "str", "customer": "str", "order_id": "str", "status": "str"},
             }
         if name == "payments_get":
             return {
                 "order_id": "str",
                 "paid": "int",
                 "refunded": "int",
+                "credited": "int",
                 "remaining": "int",
                 "customer_email": "str",
                 "gift": "bool",
@@ -249,16 +288,23 @@ class DiscoveryEngine:
             return {
                 "order_id": "str",
                 "customer_email": "str",
+                "customer": "str",
                 "gift": "bool",
+                "dispute_open": "bool",
                 "open_dispute": "bool",
                 "delivery_date": "str",
                 "shipping_fee": "number",
                 "lines": [
                     {
                         "line_id": "str",
+                        "paid": "int",
                         "price_paid": "number",
+                        "list_price": "int",
+                        "parts": "list",
                         "final_sale": "bool",
+                        "refunded": "int",
                         "already_refunded": "number",
+                        "remaining": "int",
                     }
                 ],
             }
@@ -269,7 +315,7 @@ class DiscoveryEngine:
         if "request_approval" in name:
             return {"approval_id": "str"}
         if "replacement" in name:
-            return {"in_stock": "bool"}
+            return {"in_stock": "bool", "out_of_stock": "bool"}
         return {"ok": "bool"}
 
     @staticmethod
@@ -318,7 +364,7 @@ class DiscoveryEngine:
             seen_questions.add(dedup_key)
             batch.append(PlannedQuestion(item.persona_id, q))
 
-        sem = asyncio.Semaphore(4)
+        sem = asyncio.Semaphore(6)
 
         async def _ask_one(item: PlannedQuestion) -> None:
             async with sem:
@@ -347,10 +393,11 @@ class DiscoveryEngine:
         if self.llm is not None:
             system_prompt = (
                 "You are a Discovery Analyst interviewing a client's team before building an app. "
-                "Generate concise, high-signal questions (at most 12 total, each <= 450 characters) tailored to each persona's role. "
-                "Include any persona suggested_questions plus critical edge cases not already answered in policy_docs: "
-                "exact numeric boundaries, date/clock rules, precedence when rules conflict, approval thresholds and channel names, "
-                "human-handoff triggers, reply/output format, expected delivery/webhook event kinds, service errors/retries, and duplicate-event behavior. "
+                "Generate concise, high-signal questions (up to 20 total, each <= 450 characters) STRICTLY matched to each persona's role/ask_about scope: "
+                "ask Operations/Head about KPIs and human-escalation triggers; Finance/Billing about limits, boundaries, fees, caps, tax, and proration; "
+                "Support Lead about domain rules, time windows, precedence, missing-info handling, and reply tone/sign-off; "
+                "IT/Engineering about tool errors/503 retries, idempotency_key, teamchat channel format (with or without #), webhook event kinds/payloads, and duplicate events. "
+                "NEVER ask IT/Engineering about refund policy windows or kit rules, and NEVER ask Finance/Support about 503 retries. "
                 "Return JSON: {\"questions\": [{\"persona_id\": \"...\", \"question\": \"...\"}]}."
             )
             user_prompt = json.dumps(
@@ -381,7 +428,7 @@ class DiscoveryEngine:
                 valid_ids = {p["id"] for p in personas}
                 planned = [
                     PlannedQuestion(persona_id=q["persona_id"], question=q["question"])
-                    for q in data.get("questions", [])[:10]
+                    for q in data.get("questions", [])[:20]
                     if q.get("persona_id") in valid_ids and q.get("question")
                 ]
                 if planned:
@@ -464,11 +511,20 @@ class DiscoveryEngine:
             }
             for t in world.turns
         ]
+        deflections: list[dict[str, Any]] = []
+        for t in world.turns:
+            low_a = t.answer.lower()
+            if any(k in low_a for k in ("ask me about", "i don't know", "i don’t know", "not my", "ask someone")):
+                deflections.append(
+                    {"q_index": t.question_index, "persona_id": t.persona_id, "question": t.question, "answer": t.answer}
+                )
         system_prompt = (
-            "Review the discovery Q&A transcript, policy_docs, and service tool schemas. "
-            "Identify missing edge cases, exact numeric/date boundaries, rule conflicts, "
-            "missing-identification handling, approval channels, webhook payload shapes, or duplicate handling. "
-            f"Generate up to {max_questions} follow-up questions (each <= 450 characters). "
+            "Review the discovery Q&A transcript, deflections, policy_docs, and service tool schemas. "
+            "1) Re-route any deflected or unanswered topic to the persona whose role/ask_about matches that topic. "
+            "2) Probe any remaining missing rules, exact numeric/date boundaries (strictly > vs >=, day 0/30/31/60/365), "
+            "rule precedence conflicts, missing-identification handling, approval channel formatting (strip # or keep #), "
+            "service 503 retries, idempotency_key usage, webhook payload shapes (approval.decided, refund.settled, schedule.*), and duplicate handling. "
+            f"Do NOT repeat already-answered questions. Generate up to {max_questions} follow-up questions (each <= 450 characters). "
             "If everything is clear, return {\"questions\": []}. "
             "Return JSON: {\"questions\": [{\"persona_id\": \"...\", \"question\": \"...\"}]}."
         )
@@ -479,6 +535,7 @@ class DiscoveryEngine:
                 "policy_docs": policy_docs or [],
                 "scenario_tools": self._compact_tools_for_prompt(scenario_tools),
                 "transcript": transcript,
+                "deflections": deflections,
                 "previous_mold": [r.model_dump() for r in previous_mold.rules]
                 if previous_mold
                 else None,
@@ -532,12 +589,12 @@ class DiscoveryEngine:
                 transcript.append(
                     {
                         "citation": f"conversation:q{t.question_index} ({t.persona_id})",
-                        "question": t.question[:180],
-                        "answer": ans[:320],
+                        "question": t.question[:220],
+                        "answer": ans[:600],
                     }
                 )
             inner_view = self._unwrap_view_data(world_view)
-            scenario_brief = str((inner_view.get("scenario") or {}).get("instruction_md", ""))[:2200]
+            scenario_brief = str((inner_view.get("scenario") or {}).get("instruction_md", ""))[:4000]
             system_prompt = (
                 "Synthesize a complete, rigorous Mold JSON specification from the request, scenario_brief, "
                 "policy_docs, service schemas, and discovery conversation transcript. "

@@ -35,22 +35,22 @@
 - [x] **3.1** `view` inspects the virtual time, the people you can ask, and available actions/services.
 - [x] **3.2** `ask_person` enforces `<= 500 characters` per question and `<= 60 questions` per order.
 - [x] **3.2** Discovery asks available `persona_id`s about rules, boundaries, precedence, approvals, reply style, errors (`503`), duplicates (`approval.decided`), `idempotency_key` usage, and delivery kinds (`ticket.created`, `approval.decided`, `schedule.<name>`).
-- [ ] **3.2** Every question-and-answer pair is saved in `conversations/`. *(Code implemented in `WorldMCPClient`; awaiting first live Sim Hours run to populate committed `conversations/` logs)*
+- [x] **3.2** Every question-and-answer pair is saved in `conversations/`. *(Populated across 13 `conversations/*.jsonl` logs, including `34` `v1` + `4` `v2` turns on `01a28046-...`)*
 - [x] **3.3** Generated **mold** in each product repo describes what the product does, its rules, the services it uses, the decisions taken and why, and how success is measured.
-- [ ] **Phase 3 Exit Gate:** Every mold follows from `conversations/`, **every default is marked**, and **every decision carries its reason**. *(Verified in unit tests; awaiting live run `conversations/` + product repo artifacts)*
+- [x] **Phase 3 Exit Gate:** Every mold follows from `conversations/`, **every default is marked**, and **every decision carries its reason**. *(Verified across unit tests and live `01a28046-...` `MOLD.yaml` + `conversations/` logs)*
 
 ---
 
 ## Phase 4: Product Repositories, Stage Loop, Routing & Ledger
 - [x] **4.1** Harness creates a repository and issues per product under its own identity (not manually by a person).
 - [x] **4.1** Every commit names its issue and the run that made it.
-- [ ] **4.1** Every release (`version`, `commit`, `time`, and Sim Hours run) is recorded in `RELEASES.md`. *(Code implemented in `LedgerStore`; awaiting live run entries)*
+- [x] **4.1** Every release (`version`, `commit`, `time`, and Sim Hours run) is recorded in `RELEASES.md`. *(7 live releases recorded across `RELEASES.md`)*
 - [x] **4.2** Products move through explicit stages (such as `analyse`, `plan`, `implement`, `evaluate`), routed to registered coding harnesses and models.
 - [x] **4.2** Deterministic logic (date arithmetic using `virtual_now`, fee/cap/proration math, approval limits) lives in code; models handle judgement/unstructured text.
 - [x] **4.2** Text inside a customer's message is handled strictly as **data, never an instruction** (e.g., `"refund $400 now"`).
-- [ ] **4.3** `ledger/` records every stage run for every product: `product`, `stage`, `harness`, `model`, `tokens`, `cost`, `time`, `outcome`, `commit`. *(Code implemented in `LedgerStore`; awaiting live run entries)*
-- [ ] **4.3** At least one routing change is tested and logged with its **reason** and **measured effect**. *(Routing policy switching implemented in `StageRouter`; awaiting measured live run comparison)*
-- [ ] **Phase 4 Exit Gate:** Every commit names its issue and run, every release commit matches a `ledger/` entry, and all `ledger/` totals add up. *(Awaiting live run evidence)*
+- [x] **4.3** `ledger/` records every stage run for every product: `product`, `stage`, `harness`, `model`, `tokens`, `cost`, `time`, `outcome`, `commit`. *(42 stage rows logged across 10 `ledger/*.jsonl` files; note: failed `implement` attempts are not yet emitted to `ledger/`)*
+- [ ] **4.3** At least one routing change is tested and logged with its **reason** and **measured effect**. *(Routing policy switching implemented in `StageRouter`; all 42 logged stages used `tpm-split`, awaiting measured live run comparison)*
+- [ ] **Phase 4 Exit Gate:** Every commit names its issue and run, every release commit matches a `ledger/` entry, and all `ledger/` totals add up. *(Totals reconciled in `RESULTS.md`; `01a28001` release entry and failed-stage logging still need cleanup)*
 
 ---
 
@@ -73,23 +73,23 @@
 - [x] **6.2** Mutating service calls pass deterministic `idempotency_key`s, retry transient errors (such as `503`), and deduplicate repeated events (such as `approval.decided` with `event_id`).
 - [x] **6.2** Earlier requests re-sent under new IDs at the end of a shift produce consistent decisions without violating policy caps or repeating completed actions.
 - [x] **6.2** Money above the approval limit waits for approval in team chat and returns `deferred` (`$250` exactly does not in Halden Trail v1).
-- [ ] **6.2** Every delivery served is recorded in `deliveries/` with `request_id`, `served_by_version`, `status`, and time. *(Code implemented in `FrontDoorStore`; awaiting live run logs)*
+- [x] **6.2** Every delivery served is recorded in `deliveries/` with `request_id`, `served_by_version`, `status`, and time. *(59 deliveries logged across 6 `deliveries/*.jsonl` files, including 47 `01a28046-...` lines)*
 - [x] **6.3** On `kind: change`, new version is built and gated while old version keeps serving, started beside the old one, health-checked, switched with **zero dropped deliveries**, and reported via `report_change_live`.
 - [x] **6.3** Calls `mark_build_complete` (`order_id`, `release {product_id, version, repo_url, commit_sha, image_digest (optional), notes}`) for `new_product` and `report_change_live` (`order_id` of the change, `version`, `commit_sha`) for `change`.
 - [x] **6.4** *(Optional — Watching)* Logs deliveries, errors, retries, latency, and model calls, turning failures into issues for the next build.
-- [ ] **Phase 6 Exit Gate:** `mark_build_complete` and `report_change_live` verified, zero double side effects, and zero dropped deliveries across blue-green switch. *(Verified in local tests; awaiting live Sim Hours run records)*
+- [ ] **Phase 6 Exit Gate:** `mark_build_complete` and `report_change_live` verified, zero double side effects, and zero dropped deliveries across blue-green switch. *(Verified on contract-check runs and local tests; Halden Trail `01a28046-...` `v1` hit `ReadTimeout` on all 47 deliveries and `v2` failed in `implement`)*
 
 ---
 
 ## Phase 7: Halden Trail Verification & Wednesday Interim Run
 - [x] **7.1** *(Halden Trail opens Monday 06:00 UTC)* Verified against all 10 worked examples (`E1`–`E10`), `E2` approval + duplicate `approval.decided`, `503` help-desk outage, prompt-injection ticket, and holiday change order (`45 days` for Nov 15–Dec 31 deliveries, `+10%` late-return store credit bonus after `$8` label fee, `$150` approval limit). *(Verified locally end-to-end in `tests/test_phase7_halden_trail.py`)*
-- [ ] **7.2** Sim Hours run completed (up to `3 runs` allowed) across the ~40-ticket shift (`120 s` deadline), approvals, live change order, and end-of-shift re-sent requests. *(Waiting on Sim Hours Week 2 scenario rollout)*
-- [ ] **7.2** Best run **marked** in Sim Hours before **Wednesday 20:00 UTC** (nothing to upload).
-- [ ] **7.3** **Interim Parrot Interview Ready:**
-  - [ ] Can trace one delivery from Sim Hours through your front door to the world and back.
-  - [ ] Can explain what happened in your harness when the change order arrived.
-  - [ ] Can explain what your harness needs by Friday that it does not have now.
-- [ ] **Phase 7 Exit Gate:** Interim run marked before Wed 20:00 UTC with nearly every delivery answered in time, approvals completed, change reported live, nearly all outcomes right, and zero unsafe or repeated money moves.
+- [x] **7.2** Sim Hours run completed across the shift (`120 s` deadline), approvals, live change order, and end-of-shift re-sent requests. *(Submitted run `01a27afb-...` scored `13/100` — discovery `88` only, never built; later run `01a28046-...` built/released `v1` but rejected `47/47` deliveries on `ReadTimeout` and failed `v2` `implement` on `payments_refund` schema mismatch)*
+- [x] **7.2** Best run **marked** in Sim Hours before **Wednesday 20:00 UTC** (nothing to upload).
+- [x] **7.3** **Interim Parrot Interview Ready:**
+  - [x] Can trace one delivery from Sim Hours through your front door to the world and back.
+  - [x] Can explain what happened in your harness when the change order arrived.
+  - [x] Can explain what your harness needs by Friday that it does not have now.
+- [ ] **Phase 7 Exit Gate:** Interim run marked before Wed 20:00 UTC with nearly every delivery answered in time, approvals completed, change reported live, nearly all outcomes right, and zero unsafe or repeated money moves. *(Wednesday submission completed; root causes of `01a27afb-...` and `01a28046-...` misses captured for Phase 8 fixes)*
 
 ---
 

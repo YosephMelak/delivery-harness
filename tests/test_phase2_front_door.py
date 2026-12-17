@@ -423,3 +423,124 @@ def test_relay_worker_dispatches_health_call_and_webhook(tmp_path: Path) -> None
     }
     st_out = asyncio.run(worker.process_one_message(simhours_msg))
     assert st_out["state"] == "failed"
+
+
+def test_relay_webhook_resolves_missing_product_id_and_strips_channel_hash(tmp_path: Path) -> None:
+    import importlib.util
+    from harness.orchestrator.app_generator import RUNTIME_LIB_PY
+
+    routed: list[DeliverInput] = []
+
+    async def fake_router(inp: DeliverInput) -> DeliverOutput:
+        routed.append(inp)
+        return DeliverOutput(
+            request_id=inp.request_id,
+            status="handled",
+            served_by_version="v1",
+            summary="Webhook handled",
+        )
+
+    cfg = load_config({"SIMHOURS_WORKDIR": str(tmp_path)})
+    app = create_app(
+        cfg,
+        delivery_router=fake_router,
+        deliveries_dir=tmp_path / "deliveries",
+        allow_unauth_local=True,
+    )
+    app.state.store.create_or_get_order(
+        SubmitOrderInput.model_validate(
+            {
+                "order_id": "ord-rel-1",
+                "run_id": "run-rel-1",
+                "kind": "new_product",
+                "product_id": "prod-rel-1",
+                "client_name": "Halden Trail",
+                "request_text": "Returns",
+                "world": {
+                    "mcp_url": "https://world.example/mcp",
+                    "factory_token": "ft",
+                    "app_token": "at",
+                },
+                "virtual_now": "2026-12-16T09:00:00Z",
+            }
+        ),
+        "prod-rel-1",
+    )
+
+    worker = SimHoursRelayWorker(service=app.state.service, relay_key="swrelay.v1.test")
+
+    # 1) Webhook with run_id but no product_id
+    out1 = asyncio.run(
+        worker.process_one_message(
+            {
+                "kind": "webhook",
+                "message_id": "wh-msg-1",
+                "run_id": "run-rel-1",
+                "payload": {
+                    "type": "approval.decided",
+                    "timestamp": "2026-12-16T09:20:00Z",
+                    "data": {"approval_id": "ap-1", "decision": "approved"},
+                },
+            }
+        )
+    )
+    assert out1["status"] == "handled"
+    assert routed[0].product_id == "prod-rel-1"
+    assert routed[0].payload["approved"] is True
+
+    # 2) Webhook with neither product_id nor run_id -> falls back to latest registered product
+    out2 = asyncio.run(
+        worker.process_one_message(
+            {
+                "kind": "webhook",
+                "message_id": "wh-msg-2",
+                "payload": {
+                    "type": "refund.settled",
+                    "timestamp": "2026-12-16T09:30:00Z",
+                    "data": {"refund_id": "rf-1", "order_id": "o-1", "status": "settled"},
+                },
+            }
+        )
+    )
+    assert out2["status"] == "handled"
+    assert routed[1].product_id == "prod-rel-1"
+
+    # 3) WorldToolClient strips leading '#' on teamchat_* channel names
+    rl_path = tmp_path / "runtime_lib_test.py"
+    rl_path.write_text(RUNTIME_LIB_PY, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("runtime_lib_step1", rl_path)
+    assert spec and spec.loader
+    rl_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rl_mod)
+
+    db = rl_mod.AppStateDB(tmp_path / "app_state.db")
+    wt = rl_mod.WorldToolClient("http://127.0.0.1:9/mcp", "tok", db)
+    sent_args: list[dict] = []
+
+    class _FakeResp:
+        status_code = 200
+        headers = {"content-type": "application/json"}
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"jsonrpc": "2.0", "id": "1", "result": {"structuredContent": {"ok": True}}}
+
+    class _FakeClient:
+        is_closed = False
+
+        def post(self, url: str, headers: dict, json: dict) -> _FakeResp:
+            if json.get("method") == "tools/call":
+                sent_args.append(json["params"]["arguments"])
+            return _FakeResp()
+
+    wt._initialized = True
+    wt._local.client = _FakeClient()
+    res = wt.call(
+        "teamchat_request_approval",
+        {"channel": "#refund-approvals", "subject": "S", "amount": 30000, "reason": "R10"},
+        idempotency_key="ik-1",
+    )
+    assert res["ok"] is True
+    assert sent_args[0]["channel"] == "refund-approvals"

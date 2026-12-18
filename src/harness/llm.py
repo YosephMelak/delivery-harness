@@ -101,6 +101,36 @@ class GatewayLLMClient:
         self.guardrails.record_spend(resp.cost_usd)
         return resp
 
+    @staticmethod
+    def _next_openai_fallback(
+        current_base_url: str, fallback_tier: int
+    ) -> tuple[str, str, str, int] | None:
+        """Return (base_url, api_key, model, next_tier) for the next configured OpenAI fallback."""
+        cur = current_base_url.rstrip("/")
+        candidates: list[tuple[int, str, str, str]] = [
+            (
+                1,
+                os.environ.get("HARNESS_FALLBACK_OPENAI_BASE_URL", "").strip(),
+                os.environ.get("HARNESS_FALLBACK_API_KEY", "").strip(),
+                os.environ.get("HARNESS_FALLBACK_MODEL", "").strip(),
+            ),
+            (
+                2,
+                os.environ.get("HARNESS_OPENROUTER_BASE_URL", "").strip(),
+                (
+                    os.environ.get("HARNESS_OPENROUTER_API_KEY", "").strip()
+                    or os.environ.get("OPENROUTER_API_KEY", "").strip()
+                ),
+                os.environ.get("HARNESS_OPENROUTER_MODEL", "").strip(),
+            ),
+        ]
+        for tier, url, key, model in candidates:
+            if tier <= fallback_tier:
+                continue
+            if url and key and model and url.rstrip("/") != cur:
+                return url, key, model, tier
+        return None
+
     async def _call_openai(
         self,
         *,
@@ -113,6 +143,7 @@ class GatewayLLMClient:
         temperature: float,
         started: float,
         max_tokens: int | None = None,
+        _fallback_tier: int = 0,
     ) -> LLMResponse:
         url = base_url.rstrip("/") + "/chat/completions"
         headers: dict[str, str] = {"Content-Type": "application/json"}
@@ -146,10 +177,9 @@ class GatewayLLMClient:
                 try:
                     res = await client.post(url, headers=headers, json=body)
                 except (httpx.TimeoutException, httpx.TransportError) as exc:
-                    fb_url = os.environ.get("HARNESS_FALLBACK_OPENAI_BASE_URL", "").strip()
-                    fb_key = os.environ.get("HARNESS_FALLBACK_API_KEY", "").strip()
-                    fb_model = os.environ.get("HARNESS_FALLBACK_MODEL", "").strip()
-                    if isinstance(exc, httpx.TimeoutException) and fb_url and fb_key and fb_model and base_url != fb_url:
+                    nxt = self._next_openai_fallback(base_url, _fallback_tier)
+                    if isinstance(exc, httpx.TimeoutException) and nxt is not None:
+                        fb_url, fb_key, fb_model, next_tier = nxt
                         print(f"[LLM] Switching from {model} ({type(exc).__name__}) to fallback {fb_model}", flush=True)
                         return await self._call_openai(
                             base_url=fb_url,
@@ -161,12 +191,14 @@ class GatewayLLMClient:
                             temperature=temperature,
                             started=started,
                             max_tokens=max_tokens,
+                            _fallback_tier=next_tier,
                         )
                     if attempt < 1:
                         print(f"[LLM] {type(exc).__name__} on {model}; retrying (attempt {attempt + 1})", flush=True)
                         await asyncio.sleep(2.0 * (attempt + 1))
                         continue
-                    if fb_url and fb_key and fb_model and base_url != fb_url:
+                    if nxt is not None:
+                        fb_url, fb_key, fb_model, next_tier = nxt
                         print(f"[LLM] Switching from {model} ({type(exc).__name__}) to fallback {fb_model}", flush=True)
                         return await self._call_openai(
                             base_url=fb_url,
@@ -178,13 +210,12 @@ class GatewayLLMClient:
                             temperature=temperature,
                             started=started,
                             max_tokens=max_tokens,
+                            _fallback_tier=next_tier,
                         )
                     raise
                 if res.status_code in (404, 429, 502, 503, 504):
-                    fb_url = os.environ.get("HARNESS_FALLBACK_OPENAI_BASE_URL", "").strip()
-                    fb_key = os.environ.get("HARNESS_FALLBACK_API_KEY", "").strip()
-                    fb_model = os.environ.get("HARNESS_FALLBACK_MODEL", "").strip()
-                    has_fallback = bool(fb_url and fb_key and fb_model and base_url != fb_url)
+                    nxt = self._next_openai_fallback(base_url, _fallback_tier)
+                    has_fallback = nxt is not None
                     if res.status_code != 404:
                         wait_s = 2.0 * (2**attempt)
                         raw_retry = res.headers.get("retry-after")
@@ -204,7 +235,8 @@ class GatewayLLMClient:
                             print(f"[LLM] HTTP {res.status_code} on {model}; sleeping {clamped:.1f}s (attempt {attempt + 1})", flush=True)
                             await asyncio.sleep(clamped)
                             continue
-                    if has_fallback:
+                    if nxt is not None:
+                        fb_url, fb_key, fb_model, next_tier = nxt
                         print(f"[LLM] Switching from {model} (HTTP {res.status_code}) to fallback {fb_model}", flush=True)
                         return await self._call_openai(
                             base_url=fb_url,
@@ -216,6 +248,7 @@ class GatewayLLMClient:
                             temperature=temperature,
                             started=started,
                             max_tokens=max_tokens,
+                            _fallback_tier=next_tier,
                         )
                 res.raise_for_status()
                 data = res.json()
@@ -225,7 +258,7 @@ class GatewayLLMClient:
         usage = data.get("usage") or {}
         prompt_tokens = int(usage.get("prompt_tokens", 0))
         completion_tokens = int(usage.get("completion_tokens", 0))
-        cost_usd = float(usage.get("cost_usd", 0.0))
+        cost_usd = float(usage.get("cost_usd", usage.get("cost", 0.0)) or 0.0)
         text = data["choices"][0]["message"]["content"]
         return LLMResponse(
             text=text,

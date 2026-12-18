@@ -698,6 +698,10 @@ async def test_discovery_multi_wave_deflection_rerouting_and_llm_fast_fallback(
             }
         )
 
+    from harness.config import ModelEndpointConfig
+    from harness.guardrails import RunGuardrails
+    from harness.llm import GatewayLLMClient
+
     gw = GatewayLLMClient(
         ModelEndpointConfig(
             openai_base_url="http://mock-llm/primary/v1",
@@ -712,6 +716,133 @@ async def test_discovery_multi_wave_deflection_rerouting_and_llm_fast_fallback(
     r = await gw.complete(system_prompt="hi", user_prompt="hello")
     assert r.model == "fb-model"
     assert called_urls == ["primary", "fallback"]
+
+
+@pytest.mark.anyio
+async def test_gateway_llm_client_tertiary_openrouter_fallback_and_cost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = FastAPI()
+    called_urls: list[str] = []
+
+    @app.post("/primary/v1/chat/completions")
+    async def primary_llm() -> JSONResponse:
+        called_urls.append("primary")
+        return JSONResponse({"error": "rate limit"}, status_code=429, headers={"retry-after": "30"})
+
+    @app.post("/fallback/v1/chat/completions")
+    async def fallback_llm() -> JSONResponse:
+        called_urls.append("fallback")
+        return JSONResponse({"error": "rate limit"}, status_code=429, headers={"retry-after": "30"})
+
+    @app.post("/openrouter/v1/chat/completions")
+    async def openrouter_llm() -> JSONResponse:
+        called_urls.append("openrouter")
+        return JSONResponse(
+            {
+                "model": "google/gemini-2.5-flash-lite",
+                "choices": [{"message": {"content": '{"ok": "openrouter"}'}}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 8, "cost": 0.000123},
+            }
+        )
+
+    transport = httpx.ASGITransport(app=app)
+    orig_init = httpx.AsyncClient.__init__
+
+    def wrapped_init(self: httpx.AsyncClient, *args: Any, **kwargs: Any) -> None:
+        kwargs["transport"] = transport
+        orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "__init__", wrapped_init)
+    monkeypatch.setenv("HARNESS_FALLBACK_OPENAI_BASE_URL", "http://mock-llm/fallback/v1")
+    monkeypatch.setenv("HARNESS_FALLBACK_API_KEY", "fb-key")
+    monkeypatch.setenv("HARNESS_FALLBACK_MODEL", "fb-model")
+    monkeypatch.setenv("HARNESS_OPENROUTER_BASE_URL", "http://mock-llm/openrouter/v1")
+    monkeypatch.delenv("HARNESS_OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+    monkeypatch.setenv("HARNESS_OPENROUTER_MODEL", "google/gemini-2.5-flash-lite")
+
+    from harness.config import ModelEndpointConfig
+    from harness.guardrails import RunGuardrails
+    from harness.llm import GatewayLLMClient
+
+    guardrails = RunGuardrails(run_id="run-or", budget_usd=5.0, workdir=tmp_path)
+    from harness.config import ModelEndpointConfig
+    from harness.guardrails import RunGuardrails
+    from harness.llm import GatewayLLMClient
+
+    gw = GatewayLLMClient(
+        ModelEndpointConfig(
+            openai_base_url="http://mock-llm/primary/v1",
+            anthropic_base_url=None,
+            api_key="p-key",
+            budget_usd=5.0,
+            default_model="p-model",
+        ),
+        guardrails,
+    )
+    r = await gw.complete(system_prompt="hi", user_prompt="hello")
+    assert called_urls == ["primary", "fallback", "openrouter"]
+    assert r.text == '{"ok": "openrouter"}'
+    assert r.model == "google/gemini-2.5-flash-lite"
+    assert r.cost_usd == pytest.approx(0.000123)
+    assert guardrails.spent_usd == pytest.approx(0.000123)
+
+
+@pytest.mark.anyio
+async def test_gateway_llm_client_openrouter_failure_propagates_without_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = FastAPI()
+    called_urls: list[str] = []
+
+    @app.post("/primary/v1/chat/completions")
+    async def primary_llm() -> JSONResponse:
+        called_urls.append("primary")
+        return JSONResponse({"error": "rate limit"}, status_code=429, headers={"retry-after": "30"})
+
+    @app.post("/fallback/v1/chat/completions")
+    async def fallback_llm() -> JSONResponse:
+        called_urls.append("fallback")
+        return JSONResponse({"error": "unavailable"}, status_code=503, headers={"retry-after": "30"})
+
+    @app.post("/openrouter/v1/chat/completions")
+    async def openrouter_llm() -> JSONResponse:
+        called_urls.append("openrouter")
+        return JSONResponse({"error": "rate limit"}, status_code=429, headers={"retry-after": "30"})
+
+    transport = httpx.ASGITransport(app=app)
+    orig_init = httpx.AsyncClient.__init__
+
+    def wrapped_init(self: httpx.AsyncClient, *args: Any, **kwargs: Any) -> None:
+        kwargs["transport"] = transport
+        orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "__init__", wrapped_init)
+    monkeypatch.setenv("HARNESS_FALLBACK_OPENAI_BASE_URL", "http://mock-llm/fallback/v1")
+    monkeypatch.setenv("HARNESS_FALLBACK_API_KEY", "fb-key")
+    monkeypatch.setenv("HARNESS_FALLBACK_MODEL", "fb-model")
+    monkeypatch.setenv("HARNESS_OPENROUTER_BASE_URL", "http://mock-llm/openrouter/v1")
+    monkeypatch.setenv("HARNESS_OPENROUTER_API_KEY", "or-key")
+    monkeypatch.setenv("HARNESS_OPENROUTER_MODEL", "google/gemini-2.5-flash-lite")
+
+    from harness.config import ModelEndpointConfig
+    from harness.guardrails import RunGuardrails
+    from harness.llm import GatewayLLMClient
+
+    gw = GatewayLLMClient(
+        ModelEndpointConfig(
+            openai_base_url="http://mock-llm/primary/v1",
+            anthropic_base_url=None,
+            api_key="p-key",
+            budget_usd=5.0,
+            default_model="p-model",
+        ),
+        RunGuardrails(run_id="run-or-fail", budget_usd=5.0, workdir=tmp_path),
+    )
+    with pytest.raises(httpx.HTTPStatusError):
+        await gw.complete(system_prompt="hi", user_prompt="hello")
+    assert called_urls == ["primary", "fallback", "openrouter"]
 
 
 @pytest.mark.anyio

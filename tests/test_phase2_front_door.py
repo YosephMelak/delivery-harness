@@ -598,7 +598,7 @@ async def test_relay_survives_connect_timeout_on_ack_and_reply(tmp_path: Path) -
 
     assert ack_calls == 2
     assert reply_calls == 3
-    assert seen_client_keys == {"ack", "reply"}
+    assert seen_client_keys == {"control"}
     assert len(replied_outputs) == 1
     assert replied_outputs[0]["contract_version"] == "1"
 

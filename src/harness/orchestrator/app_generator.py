@@ -410,9 +410,17 @@ class WorldToolClient:
     def _get_client(self, trust_env: bool) -> httpx.Client:
         cli = getattr(self._local, "client", None)
         if cli is None or cli.is_closed:
-            kwargs: dict[str, Any] = {"timeout": self.timeout_seconds, "trust_env": trust_env}
+            kwargs: dict[str, Any] = {
+                "timeout": httpx.Timeout(
+                    connect=4.0,
+                    read=self.timeout_seconds,
+                    write=6.0,
+                    pool=6.0,
+                ),
+                "trust_env": trust_env,
+            }
             if self.mcp_url.startswith("https://"):
-                kwargs["transport"] = httpx.HTTPTransport(local_address="0.0.0.0")
+                kwargs["transport"] = httpx.HTTPTransport(local_address="0.0.0.0", retries=2)
             cli = httpx.Client(**kwargs)
             self._local.client = cli
         return cli

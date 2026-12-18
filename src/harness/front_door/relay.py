@@ -55,16 +55,21 @@ class SimHoursRelayWorker:
         client = self._clients.get(client_key)
         if client is None or client.is_closed:
             transport = (
-                httpx.AsyncHTTPTransport(local_address="0.0.0.0")
+                httpx.AsyncHTTPTransport(local_address="0.0.0.0", retries=2)
                 if self.relay_url.startswith("https://")
                 else None
             )
             client = httpx.AsyncClient(
-                timeout=httpx.Timeout(connect=10.0, read=float(self.wait_s + 20), write=10.0, pool=10.0),
+                timeout=httpx.Timeout(
+                    connect=4.0,
+                    read=float(self.wait_s + 20),
+                    write=8.0,
+                    pool=8.0,
+                ),
                 limits=httpx.Limits(
                     max_connections=8,
                     max_keepalive_connections=4,
-                    keepalive_expiry=60.0,
+                    keepalive_expiry=300.0,
                 ),
                 transport=transport,
             )
@@ -111,14 +116,14 @@ class SimHoursRelayWorker:
                         },
                     },
                     wall_timeout=12.0,
-                    client_key="init",
+                    client_key="control",
                 )
                 await self._raw_rpc(
                     "notifications/initialized",
                     {},
                     is_notification=True,
                     wall_timeout=8.0,
-                    client_key="init",
+                    client_key="control",
                 )
             except Exception as exc:  # noqa: BLE001
                 self._initialized = False
@@ -148,21 +153,36 @@ class SimHoursRelayWorker:
         if not is_notification:
             payload["id"] = str(uuid.uuid4())
 
-        client = self._get_client(client_key)
         timeout_val = wall_timeout if wall_timeout is not None else float(self.wait_s + 12)
-        try:
-            resp = await asyncio.wait_for(
-                client.post(self.relay_url, headers=headers, json=payload),
-                timeout=timeout_val,
-            )
-        except httpx.TransportError:
-            stale = self._clients.pop(client_key, None)
-            if stale is not None and not stale.is_closed:
-                try:
-                    await stale.aclose()
-                except Exception:  # noqa: BLE001
-                    pass
-            raise
+        max_connect_tries = 3 if not is_notification else 1
+        resp: httpx.Response | None = None
+        for attempt in range(max_connect_tries):
+            client = self._get_client(client_key)
+            try:
+                resp = await asyncio.wait_for(
+                    client.post(self.relay_url, headers=headers, json=payload),
+                    timeout=timeout_val,
+                )
+                break
+            except httpx.ConnectTimeout:
+                stale = self._clients.pop(client_key, None)
+                if stale is not None and not stale.is_closed:
+                    try:
+                        await stale.aclose()
+                    except Exception:  # noqa: BLE001
+                        pass
+                if attempt + 1 >= max_connect_tries:
+                    raise
+                await asyncio.sleep(0.15 * (attempt + 1))
+            except httpx.TransportError:
+                stale = self._clients.pop(client_key, None)
+                if stale is not None and not stale.is_closed:
+                    try:
+                        await stale.aclose()
+                    except Exception:  # noqa: BLE001
+                        pass
+                raise
+        assert resp is not None
         if resp.status_code >= 400:
             raise RuntimeError(f"Relay HTTP {resp.status_code} on {method}: {resp.text}")
         sid = resp.headers.get("mcp-session-id")
@@ -354,7 +374,7 @@ class SimHoursRelayWorker:
                     "endpoint_inbox_ack",
                     {"message_id": message_id},
                     wall_timeout=10.0,
-                    client_key="ack",
+                    client_key="control",
                 )
                 return
             except Exception as exc:  # noqa: BLE001
@@ -387,7 +407,7 @@ class SimHoursRelayWorker:
                         "endpoint_reply",
                         {"message_id": message_id, "output": output},
                         wall_timeout=15.0,
-                        client_key="reply",
+                        client_key="control",
                     )
                     break
                 except Exception:
@@ -411,7 +431,7 @@ class SimHoursRelayWorker:
                         "error": {"code": "tool_error", "message": str(exc)[:1000]},
                     },
                     wall_timeout=15.0,
-                    client_key="reply",
+                    client_key="control",
                 )
             except Exception as reply_exc:  # noqa: BLE001
                 print(

@@ -81,11 +81,16 @@ class WorldMCPClient:
         client = self._clients_by_loop.get(key)
         if client is None or client.is_closed:
             kwargs: dict[str, Any] = {
-                "timeout": self.timeout_seconds,
+                "timeout": httpx.Timeout(
+                    connect=5.0,
+                    read=self.timeout_seconds,
+                    write=10.0,
+                    pool=10.0,
+                ),
                 "trust_env": trust_env,
             }
             if self.mcp_url.startswith("https://"):
-                kwargs["transport"] = httpx.AsyncHTTPTransport(local_address="0.0.0.0")
+                kwargs["transport"] = httpx.AsyncHTTPTransport(local_address="0.0.0.0", retries=2)
             client = httpx.AsyncClient(**kwargs)
             self._clients_by_loop[key] = client
         return client

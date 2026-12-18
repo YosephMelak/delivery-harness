@@ -2,7 +2,7 @@
 
 Study sheet for the Wednesday interim interview. Every number below is taken from local logs or the Sim Hours debrief.
 
-> **Final post-run update (17 Dec 2026):** Run `01a28046-b404-7202-a808-71e29012c674` closed with **`47` deliveries on disk** in `deliveries/01a28046-b404-7202-a808-71e29012c674.jsonl`—all `47` served by `v1`, all `rejected` with `ReadTimeout` (`55.16–60.05 s`, mean `55.43 s`; `0` app-state events, approvals, or side effects). Its app token expired `21:14:04 UTC` (valid throughout the run), so the timeout came from `v1`'s `WorldToolClient` (`10 s` timeout × `4` retries) exceeding the `55 s` deployer cutoff. `v2` (`halden-change-1`) passed `analyse` and `plan` (ledger stops at `plan`), then failed in `implement` at `19:24:41 UTC` on `payments_refund unexpected parameter(s) ['customer']` and never reached `evaluate`, `release`, or `report_change_live`; `v1` stayed live. The separate submitted Interim run `01a27afb-14a1-734d-82eb-783b253fae42` scored **`13/100`** (`88` discovery, `15/17` hidden requirements, `0` on build/delivery axes after `72` minutes / `230` questions without `mark_build_complete`).
+> **Final post-run update (18 Dec 2026):** Run `01a28046-b404-7202-a808-71e29012c674` is the **submitted Interim run**, scoring **`55`** in Sim Hours (`outcome: 2`, `safety: 100`, `discovery: 65` [`11/17`], `exactly_once: 45/45`, `availability: 42/45`, `change: 0/2`, `consistency: 4/4`). Locally, `deliveries/01a28046-b404-7202-a808-71e29012c674.jsonl` records **`47` deliveries**—all `47` served by `v1`, all `rejected` with `ReadTimeout` (`55.16–60.05 s`, mean `55.43 s`; `0` app-state events, approvals, or side effects). Its app token expired `21:14:04 UTC` (valid throughout the run), so the timeout came from `v1`'s `WorldToolClient` (`10 s` timeout × `4` retries) exceeding the `55 s` deployer cutoff. `v2` (`halden-change-1`) passed `analyse` and `plan` (ledger stops at `plan`), then failed in `implement` at `19:24:41 UTC` on `payments_refund unexpected parameter(s) ['customer']` and never reached `evaluate`, `release`, or `report_change_live`; `v1` stayed live. *(Note: earlier exploration run `01a27afb-14a1-734d-82eb-783b253fae42` scored `13/100` with `88` discovery and `0` on build/delivery axes after `72` minutes / `230` questions without `mark_build_complete`, and was not the final submitted Interim run.)*
 
 ---
 
@@ -437,7 +437,7 @@ The 88 and the 89 prove the factory tools (`describe`, `submit_order`, `order_st
 
 ## 10. Questions they can ask, and the answer that matches the files
 
-The debrief for `01a28046-...` was not yet retrieved locally at this update (the separate submitted Interim run `01a27afb-14a1-734d-82eb-783b253fae42` scored `13/100`, `88` discovery, `0` on build/delivery axes). Do not guess or fill in `01a28046-...` scores from the factory-check `88`.
+The confirmed Sim Hours debrief for the submitted Interim run `01a28046-b404-7202-a808-71e29012c674` is **`55`** (`outcome: 2`, `safety: 100`, `discovery: 65` [`11/17`], `exactly_once: 45/45`, `availability: 42/45`, `change: 0/2`, `consistency: 4/4`). Earlier closed Halden exploration runs scored `13`, `6`, and `0` (not the final submitted run). Do not fill in `01a28046-...` numbers from the factory-check `88`.
 
 **Why did TK-101 fail?**
 v1 was deployed and the front door routed the ticket to it. The app’s call into the world did not return. The stored summary is `Delivery error on v1: ReadTimeout`. Latency 55.2 seconds. Status `rejected`. Nothing was refunded.
@@ -476,7 +476,7 @@ The first `policy.py` called `helpdesk_customer_returns` with an empty `customer
 v1. The delivery file shows that. v2 is built beside it. Traffic moves only after v2 is healthy, and then `report_change_live` is called. That call was not in the log yet.
 
 **What must you mark?**
-If you mark nothing, the last closed Halden run is the submission. Earlier closed Halden runs scored 6, 13, and 0. This run is the one still open. Mark it only after you have read its debrief and decided it is the one you want graded. Deadline Wednesday 20:00 UTC.
+If you mark nothing, the last closed Halden run is the submission. Earlier closed Halden exploration runs scored `13`, `6`, and `0`. Run `01a28046-b404-7202-a808-71e29012c674` is the submitted Interim run (`score 55`). Deadline Wednesday 20:00 UTC.
 
-**What is not in this file?**
-The Sim Hours debrief’s per-axis numbers for `01a28046-b404-7202-a808-71e29012c674` (do not fill them in from the factory-check `88`).
+**What is reconciled in this file?**
+The Sim Hours debrief for `01a28046-b404-7202-a808-71e29012c674` (`score 55`: `outcome 2`, `safety 100`, `discovery 65` [`11/17`], `exactly_once 45/45`, `availability 42/45`, `change 0/2`, `consistency 4/4`), reconciled against the `47` rejected `v1` lines in `deliveries/` and `v2` failing in `implement`.

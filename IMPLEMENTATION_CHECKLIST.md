@@ -83,13 +83,13 @@
 
 ## Phase 7: Halden Trail Verification & Wednesday Interim Run
 - [x] **7.1** *(Halden Trail opens Monday 06:00 UTC)* Verified against all 10 worked examples (`E1`–`E10`), `E2` approval + duplicate `approval.decided`, `503` help-desk outage, prompt-injection ticket, and holiday change order (`45 days` for Nov 15–Dec 31 deliveries, `+10%` late-return store credit bonus after `$8` label fee, `$150` approval limit). *(Verified locally end-to-end in `tests/test_phase7_halden_trail.py`)*
-- [x] **7.2** Sim Hours run completed across the shift (`120 s` deadline), approvals, live change order, and end-of-shift re-sent requests. *(Submitted run `01a27afb-...` scored `13/100` — discovery `88` only, never built; later run `01a28046-...` built/released `v1` but rejected `47/47` deliveries on `ReadTimeout` and failed `v2` `implement` on `payments_refund` schema mismatch)*
+- [x] **7.2** Sim Hours run completed across the shift (`120 s` deadline), approvals, live change order, and end-of-shift re-sent requests. *(Submitted Interim run `01a28046-...` scored `55`: `safety 100`, `exactly_once 45/45`, `availability 42/45`, `consistency 4/4`, `discovery 65` [`11/17`], `outcome 2`, `change 0/2`; `v1` rejected `47/47` deliveries on `ReadTimeout` and `v2` failed `implement` on `payments_refund` schema mismatch. Earlier exploration run `01a27afb-...` scored `13/100`)*
 - [x] **7.2** Best run **marked** in Sim Hours before **Wednesday 20:00 UTC** (nothing to upload).
 - [x] **7.3** **Interim Parrot Interview Ready:**
   - [x] Can trace one delivery from Sim Hours through your front door to the world and back.
   - [x] Can explain what happened in your harness when the change order arrived.
   - [x] Can explain what your harness needs by Friday that it does not have now.
-- [ ] **Phase 7 Exit Gate:** Interim run marked before Wed 20:00 UTC with nearly every delivery answered in time, approvals completed, change reported live, nearly all outcomes right, and zero unsafe or repeated money moves. *(Wednesday submission completed; root causes of `01a27afb-...` and `01a28046-...` misses captured for Phase 8 fixes)*
+- [ ] **Phase 7 Exit Gate:** Interim run marked before Wed 20:00 UTC with nearly every delivery answered in time, approvals completed, change reported live, nearly all outcomes right, and zero unsafe or repeated money moves. *(Wednesday submission `01a28046-...` completed with `score 55`; root causes of `v1` `ReadTimeout` and `v2` `implement` failure fixed for Friday)*
 
 ---
 

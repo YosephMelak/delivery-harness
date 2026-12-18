@@ -575,3 +575,108 @@ def handle_delivery(*, request_id: str, kind: str, virtual_now: str, payload: di
     assert llm.calls == 2
     assert "payments_refund allowed_args=" in llm.prompts[1]["user"]["repair_feedback"]
     assert "['amount', 'idempotency_key', 'line_id', 'order_id', 'reason']" in llm.prompts[1]["user"]["repair_feedback"]
+
+
+def test_smoke_test_rejects_fabricated_approval_id_and_requires_both_approval_forms() -> None:
+    from harness.discovery.mold import Mold, MoldGuardrails, MoldRule, ServiceSpec
+    from harness.orchestrator.app_generator import ProductAppGenerator
+
+    mold = Mold(
+        product_id="larkspur-smoke-test",
+        version="v1",
+        order_id="lp-order-1",
+        run_id="run-lp",
+        client_name="Larkspur Pantry",
+        created_at_virtual_now="2026-03-08T18:00:00Z",
+        overview="Larkspur smoke regression test",
+        rules=[
+            MoldRule(id="R6", title="High Value Refund Approval", condition=">= 30000", action="request approval", precedence=1, source_citation="aoife", is_default=False, decision_reason="R6"),
+            MoldRule(id="R2", title="60d window", condition="> 60 days", action="decline", precedence=20, source_citation="policy_read", is_default=False, decision_reason="R2"),
+        ],
+        services=[
+            ServiceSpec(tool_name="helpdesk_get_ticket", description="Get ticket", input_schema={"type": "object", "properties": {"ticket_id": {"type": "string"}}, "required": ["ticket_id"], "additionalProperties": False}),
+            ServiceSpec(tool_name="payments_get", description="Get payment", input_schema={"type": "object", "properties": {"order_id": {"type": "string"}}, "required": ["order_id"], "additionalProperties": False}),
+            ServiceSpec(
+                tool_name="payments_refund",
+                description="Refund payment",
+                requires_idempotency_key=True,
+                input_schema={
+                    "type": "object",
+                    "properties": {"amount": {"type": "integer", "minimum": 1}, "idempotency_key": {"type": "string"}, "order_id": {"type": "string"}, "reason": {"type": "string"}},
+                    "required": ["amount", "idempotency_key", "order_id", "reason"],
+                    "additionalProperties": False,
+                },
+            ),
+            ServiceSpec(
+                tool_name="teamchat_request_approval",
+                description="Request approval",
+                requires_idempotency_key=True,
+                input_schema={
+                    "type": "object",
+                    "properties": {"channel": {"type": "string"}, "amount": {"type": "integer"}, "reason": {"type": "string"}, "idempotency_key": {"type": "string"}},
+                    "required": ["channel", "amount", "reason", "idempotency_key"],
+                    "additionalProperties": False,
+                },
+            ),
+        ],
+        guardrails=MoldGuardrails(approval_limit=30000.0, approval_limit_strictly_greater=False, approval_channel="#accounts", source_citation="aoife", is_default=False, decision_reason="threshold"),
+    )
+
+    template = '''from typing import Any
+from runtime_lib import AppStateDB, WorldToolClient, days_since, parse_virtual_date, round_money, make_idempotency_key, frame_untrusted_text, extract_untrusted_facts
+
+def handle_delivery(*, request_id: str, kind: str, virtual_now: str, payload: dict[str, Any], mold: dict[str, Any], state_db: AppStateDB, world: WorldToolClient | None) -> tuple[str, str]:
+    if world is None:
+        return ("handled", "offline")
+    if kind == "approval.decided":
+        aid = str(payload.get("approval_id") or "")
+        pend = state_db.get_pending_approval(aid)
+        if not pend or pend.get("status") != "pending":
+            return ("handled", "already resolved")
+        {APPROVAL_CHECK}
+        if not approved:
+            state_db.mark_approval_resolved(aid, "denied")
+            return ("handled", "denied")
+        pdata = pend.get("payload") or pend
+        world.call("payments_refund", {{"order_id": pdata["order_id"], "amount": pdata["amount"], "reason": "R6"}}, idempotency_key=make_idempotency_key(aid, "payments_refund"))
+        state_db.mark_approval_resolved(aid, "resolved")
+        return ("handled", "approved")
+    if kind != "ticket.created":
+        return ("handled", f"ack {{kind}}")
+    tid = str(payload.get("ticket_id") or "")
+    t = world.call("helpdesk_get_ticket", {{"ticket_id": tid}})
+    oid = str(payload.get("order_id") or t.get("order_id") or "")
+    if not oid:
+        return ("handled", "need order")
+    o = world.call("payments_get", {{"order_id": oid}})
+    deliv = o.get("delivered_at") or o.get("delivery_date") or ""
+    if deliv and days_since(deliv, virtual_now) > 60:
+        return ("handled", "Politely declined past 60d window")
+    amt = int(o.get("paid") or 5000)
+    if amt >= 30000:
+        ap = world.call("teamchat_request_approval", {{"channel": "accounts", "amount": amt, "reason": "R6"}}, idempotency_key=make_idempotency_key(tid, "teamchat_request_approval"))
+        {SAVE_LINE}
+        return ("deferred", "awaiting approval")
+    world.call("payments_refund", {{"order_id": oid, "amount": amt, "reason": "R3"}}, idempotency_key=make_idempotency_key(tid, "payments_refund"))
+    return ("handled", "refunded")
+'''
+
+    fabricated_id_code = template.format(
+        APPROVAL_CHECK='approved = (payload.get("approved") is True) or (str(payload.get("status") or payload.get("decision") or "").lower() == "approved")',
+        SAVE_LINE='state_db.save_pending_approval(make_idempotency_key(tid, "request_approval"), tid, {"order_id": oid, "amount": amt})',
+    )
+    err_fab = ProductAppGenerator._smoke_test_policy(fabricated_id_code, mold)
+    assert err_fab and "ap-smoke-1" in err_fab
+
+    status_ignored_code = template.format(
+        APPROVAL_CHECK='approved = payload.get("approved") is True',
+        SAVE_LINE='state_db.save_pending_approval(str(ap.get("approval_id") or ap.get("id") or ""), tid, {"order_id": oid, "amount": amt})',
+    )
+    err_status = ProductAppGenerator._smoke_test_policy(status_ignored_code, mold)
+    assert err_status and "status='approved'" in err_status
+
+    valid_code = template.format(
+        APPROVAL_CHECK='approved = (payload.get("approved") is True) or (str(payload.get("status") or payload.get("decision") or "").lower() == "approved")',
+        SAVE_LINE='state_db.save_pending_approval(str(ap.get("approval_id") or ap.get("id") or ""), tid, {"order_id": oid, "amount": amt})',
+    )
+    assert ProductAppGenerator._smoke_test_policy(valid_code, mold) is None

@@ -301,8 +301,24 @@ def test_runtime_lib_extraction_and_escalate_only_schema_alignment(
     f3 = rl_mod._regex_extract_facts("Order number is HT-1042, please refund $172.")
     assert f3["order_id"] == "HT-1042"
     assert f3["amount_cents"] == 17200
+    assert f3["intent"] == "refund"
 
-    # 2) extract_untrusted_facts corrects LLM 100x dollar-vs-cents confusion
+    f_spoil = rl_mod._regex_extract_facts("Milk arrived spoiled, photo attached.")
+    assert f_spoil["intent"] == "spoiled"
+    assert f_spoil["is_spoiled"] is True
+    assert f_spoil["has_photo"] is True
+
+    f_no_photo = rl_mod._regex_extract_facts("Milk is spoiled, no photo attached. Also skip next box.")
+    assert f_no_photo["is_spoiled"] is True
+    assert f_no_photo["has_photo"] is False
+    assert f_no_photo["wants_skip"] is True
+    assert f_no_photo["intent"] == "skip"
+
+    f_missing = rl_mod._regex_extract_facts("The salmon was missing from my box.")
+    assert f_missing["is_missing_item"] is True
+    assert f_missing["intent"] == "missing"
+
+    # 2) extract_untrusted_facts corrects LLM 100x dollar-vs-cents confusion and merges regex defaults
     monkeypatch.setenv("APP_MODEL_OPENAI_BASE_URL", "https://mock-llm.local/v1")
     monkeypatch.setenv("APP_MODEL_API_KEY", "test-key")
     monkeypatch.setenv("APP_MODEL_NAME", "mock-fast")
@@ -341,6 +357,8 @@ def test_runtime_lib_extraction_and_escalate_only_schema_alignment(
     )
     assert fixed["order_id"] == "CKO-1"
     assert fixed["amount_cents"] == 1000
+    assert fixed["intent"] == "refund"
+    assert fixed["has_photo"] is False
 
     # 3) ESCALATE_ONLY_POLICY_PY passes strict additionalProperties=False schemas for both Halden & Contract Check
     halden_mold = _sample_mold().model_copy(

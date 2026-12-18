@@ -111,7 +111,7 @@ def handle_delivery(
 
     if kind == "approval.decided":
         approval_id = str(payload.get("approval_id") or "")
-        approved = bool(payload.get("approved"))
+        approved = (payload.get("approved") is True) or (str(payload.get("status") or payload.get("decision") or "").lower() == "approved")
         pending = state_db.get_pending_approval(approval_id)
         if not pending:
             res = {{"status": "handled", "summary": f"Unknown approval {{approval_id}}"}}

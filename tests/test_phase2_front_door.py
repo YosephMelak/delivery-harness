@@ -559,11 +559,19 @@ async def test_relay_survives_connect_timeout_on_ack_and_reply(tmp_path: Path) -
     ack_calls = 0
     reply_calls = 0
     replied_outputs: list[dict[str, Any]] = []
+    seen_client_keys: set[str] = set()
+
+    assert worker._get_client("poll-0") is not worker._get_client("poll-1")
 
     async def fake_relay_call(
-        tool_name: str, arguments: dict[str, Any], *, wall_timeout: float | None = None
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        wall_timeout: float | None = None,
+        client_key: str = "default",
     ) -> Any:
         nonlocal ack_calls, reply_calls
+        seen_client_keys.add(client_key)
         if tool_name == "endpoint_inbox_ack":
             ack_calls += 1
             if ack_calls == 1:
@@ -590,6 +598,7 @@ async def test_relay_survives_connect_timeout_on_ack_and_reply(tmp_path: Path) -
 
     assert ack_calls == 2
     assert reply_calls == 3
+    assert seen_client_keys == {"ack", "reply"}
     assert len(replied_outputs) == 1
     assert replied_outputs[0]["contract_version"] == "1"
 

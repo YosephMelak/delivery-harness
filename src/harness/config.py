@@ -216,7 +216,7 @@ def load_config(env: dict[str, str] | None = None) -> HarnessConfig:
         name=source.get("HARNESS_NAME", "verified-delivery-harness"),
         version=source.get("HARNESS_VERSION", "0.1.0"),
         repo_url=source.get(
-            "HARNESS_REPO_URL", "https://github.com/your-org/verified-delivery-harness"
+            "HARNESS_REPO_URL", "https://github.com/trp2-harness-factory/delivery-harness"
         ),
         host=source.get("HOST", "0.0.0.0"),
         port=int(source.get("PORT", "8080")),

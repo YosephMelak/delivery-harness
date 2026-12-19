@@ -9,6 +9,12 @@ __pycache__/
 *.sqlite3
 workdir/
 tmp/
+interview/
+scripts/
+IMPLEMENTATION_CHECKLIST.md
+IMPLEMENTATION_PLAN.md
+TRP2_WEEK2_PROJECT_GUIDE.md
+*.docx
 !ledger/.gitkeep
 !conversations/.gitkeep
 !deliveries/.gitkeep

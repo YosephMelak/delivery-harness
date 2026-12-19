@@ -1238,3 +1238,91 @@ def handle_delivery(*, request_id: str, kind: str, virtual_now: str, payload: di
         '        state_db.mark_approval_resolved(aid, "resolved")',
     )
     assert ProductAppGenerator._smoke_test_policy(with_post_code, mold_v2) is None
+
+
+def test_smoke_window_rule_ignores_300_threshold_and_enriches_t1_refund_feedback() -> None:
+    from harness.discovery.mold import DeliveryKindSpec, Mold, MoldGuardrails, MoldRule, ServiceSpec
+    from harness.orchestrator.app_generator import ProductAppGenerator
+
+    services = [
+        ServiceSpec(tool_name="helpdesk_get_ticket", description="Get ticket", input_schema={"type": "object", "properties": {"ticket_id": {"type": "string"}}, "required": ["ticket_id"]}),
+        ServiceSpec(tool_name="helpdesk_reply", description="Reply", mutating=True, input_schema={"type": "object", "properties": {"ticket_id": {"type": "string"}, "text": {"type": "string"}}, "required": ["ticket_id", "text"]}),
+        ServiceSpec(tool_name="payments_get", description="Get order", input_schema={"type": "object", "properties": {"order_id": {"type": "string"}}, "required": ["order_id"]}),
+        ServiceSpec(tool_name="payments_refund", description="Refund", mutating=True, input_schema={"type": "object", "properties": {"order_id": {"type": "string"}, "amount": {"type": "integer"}, "reason": {"type": "string"}}, "required": ["order_id", "amount"]}),
+        ServiceSpec(tool_name="teamchat_request_approval", description="Approval", mutating=True, input_schema={"type": "object", "properties": {"channel": {"type": "string"}, "amount": {"type": "integer"}}, "required": ["channel", "amount"]}),
+    ]
+    kinds = [
+        DeliveryKindSpec(kind="ticket.created", description="Ticket", payload_fields=["ticket_id"], source_citation="req", is_default=False, decision_reason="req"),
+        DeliveryKindSpec(kind="approval.decided", description="Approval", payload_fields=["approval_id", "approved"], source_citation="req", is_default=False, decision_reason="req"),
+    ]
+    mold_300 = Mold(
+        product_id="lark-smoke-300",
+        version="v1",
+        order_id="o1",
+        run_id="r1",
+        client_name="Larkspur",
+        created_at_virtual_now="2026-03-06T12:00:00Z",
+        overview="Refund >= 300.00 requires approval",
+        services=services,
+        delivery_kinds=kinds,
+        rules=[
+            MoldRule(id="R1", title="Threshold", condition="Refund amount >= 300.00", action="Request approval in #accounts", formula="amount >= 30000", source_citation="req", is_default=False, decision_reason="req"),
+        ],
+        guardrails=MoldGuardrails(approval_limit=30000.0, approval_limit_strictly_greater=False, approval_channel="accounts", is_default=False, source_citation="req", decision_reason="req"),
+    )
+
+    candidate = '''from typing import Any
+from runtime_lib import AppStateDB, WorldToolClient, make_idempotency_key
+
+def handle_delivery(*, request_id: str, kind: str, virtual_now: str, payload: dict[str, Any], mold: dict[str, Any], state_db: AppStateDB, world: WorldToolClient | None) -> tuple[str, str]:
+    if world is None:
+        return ("handled", "offline")
+    if kind == "approval.decided":
+        aid = str(payload.get("approval_id") or "")
+        pending = state_db.get_pending_approval(aid)
+        if not pending or pending.get("status") != "pending":
+            return ("handled", "noop")
+        approved = (payload.get("approved") is True) or (str(payload.get("status") or payload.get("decision") or "").lower() == "approved")
+        if approved:
+            pd = pending.get("payload") or pending
+            world.call("payments_refund", {"order_id": pd["order_id"], "amount": pd["amount"], "reason": "Approved"}, idempotency_key=make_idempotency_key(aid, "refund"))
+        state_db.mark_approval_resolved(aid, "resolved")
+        return ("handled", "done")
+    if kind != "ticket.created":
+        return ("handled", kind)
+    tid = str(payload.get("ticket_id") or "")
+    t = world.call("helpdesk_get_ticket", {"ticket_id": tid})
+    oid = str(payload.get("order_id") or t.get("order_id") or "")
+    if not oid:
+        return ("handled", "missing order")
+    order = world.call("payments_get", {"order_id": oid})
+    rem = int(order.get("remaining") or order.get("paid") or 1000)
+    if rem >= 30000:
+        resp = world.call("teamchat_request_approval", {"channel": "accounts", "amount": rem})
+        aid = str(resp.get("approval_id") or resp.get("id") or "")
+        state_db.save_pending_approval(aid, tid, {"order_id": oid, "amount": rem, "ticket_id": tid})
+        return ("deferred", "pending")
+    world.call("payments_refund", {"order_id": oid, "amount": min(5000, rem), "reason": "Refund"}, idempotency_key=make_idempotency_key(tid, "refund"))
+    return ("handled", "refunded")
+'''
+    # '300.00'/'30000' must NOT trigger 30/60-day return window decline on t-old
+    assert ProductAppGenerator._smoke_test_policy(candidate, mold_300) is None
+
+    # Real 30/60-day window rule MUST still reject paying on t-old
+    mold_window = mold_300.model_copy(
+        update={
+            "rules": [
+                MoldRule(id="R1", title="Return window", condition="unused <= 30 days, late 31..60", action="refund else decline > 60", source_citation="req", is_default=False, decision_reason="req"),
+            ]
+        }
+    )
+    win_err = ProductAppGenerator._smoke_test_policy(candidate, mold_window)
+    assert win_err and "60d" in win_err
+
+    # Enriched smoke feedback gives completeness hint on valid t-1 no-refund failures
+    fb = ProductAppGenerator._enrich_smoke_feedback(
+        "policy.py did not execute refund/credit/replacement on valid ticket t-1",
+        mold_300,
+    )
+    assert "Completeness hint:" in fb
+    assert "general refund" in fb.lower()

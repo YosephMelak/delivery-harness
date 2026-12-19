@@ -623,6 +623,81 @@ class DiscoveryEngine:
         except Exception:
             return []
 
+    @classmethod
+    def _ground_approval_channel(
+        cls,
+        candidate: str,
+        *,
+        request_text: str,
+        inner_view: dict[str, Any],
+        policy_docs: list[dict[str, Any]] | None,
+        turns: list[Any],
+        previous_mold: Mold | None = None,
+    ) -> str:
+        """Ground approval_channel against client/world sources, stripping leading '#'.
+
+        Preserves channels explicitly stated in request_text, persona answers,
+        policy docs, scenario brief/metadata, or previous_mold, while replacing
+        ungrounded LLM-invented channel names with a grounded channel or 'approvals'.
+        """
+        req_txt = request_text or ""
+        ans_txt = "\n".join(str(getattr(t, "answer", "") or "") for t in (turns or []))
+        pol_txt = json.dumps(policy_docs or [], ensure_ascii=False)
+        brief_txt = str((inner_view.get("scenario") or {}).get("instruction_md", "") or "")
+        world_meta_txt = json.dumps(
+            {
+                "channels": inner_view.get("channels"),
+                "suggested_questions": inner_view.get("suggested_questions"),
+            },
+            ensure_ascii=False,
+        )
+        sources = [req_txt, ans_txt, pol_txt, brief_txt, world_meta_txt]
+        grounded_blob = "\n".join(s for s in sources if s)
+
+        def _extract_explicit_channels(text: str) -> list[str]:
+            found: list[str] = []
+            for m in re.finditer(r"#([A-Za-z][A-Za-z0-9_-]{1,})", text):
+                name = m.group(1)
+                if re.fullmatch(r"r\d+", name, re.IGNORECASE):
+                    continue
+                if name.lower() not in {x.lower() for x in found}:
+                    found.append(name)
+            return found
+
+        req_explicit = _extract_explicit_channels(req_txt)
+        all_explicit: list[str] = []
+        for src in sources:
+            for ch in _extract_explicit_channels(src):
+                if ch.lower() not in {x.lower() for x in all_explicit}:
+                    all_explicit.append(ch)
+
+        prev_ch = ""
+        if previous_mold and previous_mold.guardrails.approval_channel:
+            prev_ch = str(previous_mold.guardrails.approval_channel).lstrip("#").strip()
+
+        cand_bare = str(candidate or "").lstrip("#").strip()
+
+        if req_explicit:
+            if cand_bare and any(cand_bare.lower() == c.lower() for c in req_explicit):
+                return cand_bare
+            return req_explicit[0]
+
+        if cand_bare:
+            if re.search(
+                rf"(?<![A-Za-z0-9_-])#?{re.escape(cand_bare)}(?![A-Za-z0-9_-])",
+                grounded_blob,
+                re.IGNORECASE,
+            ):
+                return cand_bare
+            if prev_ch and cand_bare.lower() == prev_ch.lower():
+                return cand_bare
+
+        if all_explicit:
+            return all_explicit[0]
+        if prev_ch:
+            return prev_ch
+        return "approvals"
+
     async def _synthesize_mold(
         self,
         *,
@@ -671,7 +746,8 @@ class DiscoveryEngine:
                 "5) 'rules' MUST be a non-empty list capturing EVERY distinct policy rule and constraint (e.g. ALL of R1..R12 including Kits); NEVER drop rules. "
                 "6) 'delivery_kinds' MUST include every delivery/webhook event kind named in scenario_brief or transcript (e.g. ticket.created, approval.decided, refund.settled). "
                 "7) When previous_rules is provided (change order), preserve unchanged rules AND update/override any changed thresholds, windows, bonuses, or guardrails.approval_limit. "
-                "8) IMPORTANT: When an approval threshold is explicitly stated in the request, policy_docs, or transcript, set `guardrails.approval_limit` to that threshold (`is_default: false`, `source_citation` citing where stated). Do NOT apply conditional/future mode overrides mentioned in Q&A (such as 'in holiday mode') to `guardrails.approval_limit` or active rule thresholds unless `previous_rules` is provided (a change order) or `request_text` explicitly activates that mode. If NO numeric auto-approval limit is stated AND a `request_approval` tool (e.g. `teamchat_request_approval`) is in `scenario_tools` (and this is not preserving an unchanged limit from `previous_rules`), FAIL CLOSED: set `guardrails.approval_limit` to `0.0` (`approval_limit_strictly_greater: true`, `is_default: true`, `source_citation: \"default\"`) and include a `[DEFAULT]` rule requiring `teamchat_request_approval` for all positive refunds/credits (`amount > 0`) before calling payment tools."
+                "8) IMPORTANT: When an approval threshold is explicitly stated in the request, policy_docs, or transcript, set `guardrails.approval_limit` to that threshold (`is_default: false`, `source_citation` citing where stated). Do NOT apply conditional/future mode overrides mentioned in Q&A (such as 'in holiday mode') to `guardrails.approval_limit` or active rule thresholds unless `previous_rules` is provided (a change order) or `request_text` explicitly activates that mode. If NO numeric auto-approval limit is stated AND a `request_approval` tool (e.g. `teamchat_request_approval`) is in `scenario_tools` (and this is not preserving an unchanged limit from `previous_rules`), FAIL CLOSED: set `guardrails.approval_limit` to `0.0` (`approval_limit_strictly_greater: true`, `is_default: true`, `source_citation: \"default\"`) and include a `[DEFAULT]` rule requiring `teamchat_request_approval` for all positive refunds/credits (`amount > 0`) before calling payment tools. "
+                "9) IMPORTANT: Only set `guardrails.approval_channel` to a channel explicitly named (`#<name>` or literal channel name) in request_text, scenario_brief, policy_docs, transcript answers, or previous_rules (stripped of leading '#'); NEVER invent ungrounded channel names (such as 'finance-approvals'). If no channel is explicitly named, set `guardrails.approval_channel` to 'approvals'."
             )
             compact_tools = self._compact_tools_for_prompt(scenario_tools)
             compact_schema_hint = {
@@ -812,7 +888,14 @@ class DiscoveryEngine:
                 if not isinstance(gr, dict):
                     data["guardrails"] = {}
                     gr = data["guardrails"]
-                gr["approval_channel"] = str(gr.get("approval_channel") or "")
+                gr["approval_channel"] = self._ground_approval_channel(
+                    str(gr.get("approval_channel") or ""),
+                    request_text=request_text,
+                    inner_view=inner_view,
+                    policy_docs=policy_docs,
+                    turns=world.turns,
+                    previous_mold=previous_mold,
+                )
                 gr["source_citation"] = str(gr.get("source_citation") or "default")
                 gr["decision_reason"] = str(gr.get("decision_reason") or "Baseline safety guardrails.")
                 raw_lim = gr.get("approval_limit")
@@ -897,6 +980,7 @@ class DiscoveryEngine:
             scenario_tools=scenario_tools,
             policy_docs=policy_docs,
             world=world,
+            world_view=world_view,
             previous_mold=previous_mold,
             delivery_deadline_seconds=delivery_deadline,
         )
@@ -915,6 +999,7 @@ class DiscoveryEngine:
         world: WorldMCPClient,
         previous_mold: Mold | None,
         policy_docs: list[dict[str, Any]] | None = None,
+        world_view: dict[str, Any] | None = None,
         delivery_deadline_seconds: float | None = None,
     ) -> Mold:
         services = [
@@ -1017,7 +1102,14 @@ class DiscoveryEngine:
         fb_strict_gt: bool = (
             previous_mold.guardrails.approval_limit_strictly_greater if previous_mold else True
         )
-        fb_channel: str = previous_mold.guardrails.approval_channel if previous_mold else ""
+        fb_channel: str = self._ground_approval_channel(
+            previous_mold.guardrails.approval_channel if previous_mold else "",
+            request_text=request_text,
+            inner_view=self._unwrap_view_data(world_view or {}),
+            policy_docs=policy_docs,
+            turns=world.turns,
+            previous_mold=previous_mold,
+        )
         if has_req_approval and has_money_tool and fb_approval_limit is None:
             fb_approval_limit = 0.0
             fb_strict_gt = True

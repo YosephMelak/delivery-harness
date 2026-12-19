@@ -1143,5 +1143,53 @@ async def test_discovery_defaults_approval_limit_zero_when_request_approval_has_
     )
     assert mold.guardrails.approval_limit == 0.0
     assert mold.guardrails.approval_limit_strictly_greater is True
+    assert mold.guardrails.approval_channel == "approvals"
     assert mold.guardrails.is_default is True
     assert any(r.id == "R_DEFAULT_APPROVAL" and r.is_default for r in mold.rules)
+
+
+def test_discovery_grounds_approval_channel_and_strips_hash() -> None:
+    from types import SimpleNamespace
+    from harness.discovery.mold import Mold, MoldGuardrails, MoldRule
+
+    # 1. Ungrounded LLM-invented channel falls back to 'approvals'
+    ch1 = DiscoveryEngine._ground_approval_channel(
+        "finance-approvals",
+        request_text="Refund what the customer asks for.",
+        inner_view={},
+        policy_docs=[],
+        turns=[SimpleNamespace(question="Post in #finance-approvals?", answer="No channel mentioned.")],
+    )
+    assert ch1 == "approvals"
+
+    # 2. Explicitly stated client channel in persona answer is preserved cleanly
+    ch2 = DiscoveryEngine._ground_approval_channel(
+        "finance-approvals",
+        request_text="Process customer returns.",
+        inner_view={},
+        policy_docs=[],
+        turns=[SimpleNamespace(question="Where?", answer="Send requests to #refund-approvals.")],
+    )
+    assert ch2 == "refund-approvals"
+
+    # 3. Change-order request_text specifying #approvals overrides previous channel
+    prev = Mold(
+        product_id="p1",
+        version="v1",
+        order_id="o1",
+        run_id="r1",
+        client_name="Shop",
+        created_at_virtual_now="2026-01-05T09:00:00Z",
+        overview="Shop",
+        rules=[MoldRule(id="R1", title="Base", condition="any", action="refund", source_citation="req", is_default=False, decision_reason="ok")],
+        guardrails=MoldGuardrails(approval_limit=0.0, approval_channel="refund-approvals"),
+    )
+    ch3 = DiscoveryEngine._ground_approval_channel(
+        "#approvals",
+        request_text="From now on, post every refund in #approvals too.",
+        inner_view={},
+        policy_docs=[],
+        turns=[],
+        previous_mold=prev,
+    )
+    assert ch3 == "approvals"

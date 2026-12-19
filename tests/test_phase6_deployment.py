@@ -508,3 +508,65 @@ async def test_blue_green_recover_live_slots_and_delivery_usage_telemetry(tmp_pa
         assert watch_lines[0]["tokens"] == 150
         assert watch_lines[0]["cost_usd"] == 0.05
         assert RunGuardrails.from_config(cfg, "run-rec-1").spent_usd == 0.10
+
+
+@pytest.mark.anyio
+async def test_blue_green_survives_product_exception_and_heavy_output_without_hanging(
+    tmp_path: Path,
+) -> None:
+    repo_dir = _make_app_dir(tmp_path, "prod-crash", "v1")
+    (repo_dir / "policy.py").write_text(
+        "import sys\n"
+        "def handle_delivery(*, request_id, kind, virtual_now, payload, mold, state_db, world):\n"
+        "    if request_id == 'req-crash':\n"
+        "        sys.stdout.write('OUT ' * 25000 + '\\n')\n"
+        "        sys.stdout.flush()\n"
+        "        sys.stderr.write('ERR ' * 25000 + '\\n')\n"
+        "        sys.stderr.flush()\n"
+        "        raise RuntimeError('simulated unhandled domain crash')\n"
+        "    return 'handled', f'ok {request_id}'\n",
+        encoding="utf-8",
+    )
+
+    deployer = BlueGreenDeployer(
+        workdir=tmp_path / "workdir",
+        delivery_timeout_seconds=4.0,
+    )
+    try:
+        slot = await deployer.deploy_and_switch(
+            product_id="prod-crash",
+            version="v1",
+            commit_sha="sha-crash",
+            repo_dir=repo_dir,
+            world_mcp_url="http://127.0.0.1:9/mcp",
+            app_token="atok",
+        )
+        assert slot.log_path is not None and slot.log_path.is_file()
+
+        t0 = time.monotonic()
+        res_crash = await deployer.route_delivery(
+            DeliverInput(
+                product_id="prod-crash",
+                request_id="req-crash",
+                kind="ticket.created",
+                virtual_now="2026-12-17T06:00:00Z",
+                payload={"ticket_id": "t-crash"},
+            )
+        )
+        elapsed_crash = time.monotonic() - t0
+        assert res_crash.status == "rejected"
+        assert elapsed_crash < 3.0
+
+        res_ok = await deployer.route_delivery(
+            DeliverInput(
+                product_id="prod-crash",
+                request_id="req-ok",
+                kind="ticket.created",
+                virtual_now="2026-12-17T06:01:00Z",
+                payload={"ticket_id": "t-ok"},
+            )
+        )
+        assert res_ok.status == "handled"
+        assert res_ok.summary == "ok req-ok"
+    finally:
+        await deployer.shutdown_all()

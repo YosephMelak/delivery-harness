@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -39,6 +40,7 @@ class DeploymentSlot:
     base_url: str
     process: subprocess.Popen[bytes]
     in_flight: int = 0
+    log_path: Path | None = None
 
 
 class BlueGreenDeployer:
@@ -147,24 +149,33 @@ class BlueGreenDeployer:
         if extra_env:
             env.update(extra_env)
 
-        proc = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "uvicorn",
-                "app:app",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(port),
-                "--log-level",
-                "warning",
-            ],
-            cwd=str(repo_dir),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
+        log_dir = self.workdir / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        safe_pid = re.sub(r"[^A-Za-z0-9_.-]+", "_", product_id)
+        safe_ver = re.sub(r"[^A-Za-z0-9_.-]+", "_", version)
+        log_path = log_dir / f"{safe_pid}_{safe_ver}_{port}.log"
+        log_fh = log_path.open("ab")
+        try:
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "uvicorn",
+                    "app:app",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                    "--log-level",
+                    "warning",
+                ],
+                cwd=str(repo_dir),
+                env=env,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+            )
+        finally:
+            log_fh.close()
 
         new_slot = DeploymentSlot(
             product_id=product_id,
@@ -173,6 +184,7 @@ class BlueGreenDeployer:
             port=port,
             base_url=base_url,
             process=proc,
+            log_path=log_path,
         )
 
         try:
@@ -200,11 +212,12 @@ class BlueGreenDeployer:
         last_err = ""
         while time.monotonic() < deadline:
             if slot.process.poll() is not None:
-                stderr = (
-                    slot.process.stderr.read().decode("utf-8", errors="replace")
-                    if slot.process.stderr
-                    else ""
-                )
+                stderr = ""
+                if slot.log_path and slot.log_path.is_file():
+                    raw = slot.log_path.read_bytes()
+                    stderr = raw[-4096:].decode("utf-8", errors="replace")
+                elif slot.process.stderr:
+                    stderr = slot.process.stderr.read().decode("utf-8", errors="replace")
                 raise DeploymentError(
                     f"Product {slot.product_id} {slot.version} exited during startup: {stderr}"
                 )

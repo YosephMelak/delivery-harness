@@ -1014,3 +1014,165 @@ def handle_delivery(*, request_id: str, kind: str, virtual_now: str, payload: di
         sys.modules.pop("runtime_lib", None)
         if saved_rl is not None:
             sys.modules["runtime_lib"] = saved_rl
+
+
+def test_world_tool_client_fails_fast_on_non_retryable_domain_errors(tmp_path: Path) -> None:
+    import importlib.util
+    import httpx
+    from harness.orchestrator.app_generator import RUNTIME_LIB_PY
+
+    rl_path = tmp_path / "runtime_lib_domain.py"
+    rl_path.write_text(RUNTIME_LIB_PY, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("runtime_lib_domain", rl_path)
+    assert spec and spec.loader
+    rl_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rl_mod)
+
+    db = rl_mod.AppStateDB(tmp_path / "domain_state.db")
+
+    class _FakeResp:
+        def __init__(self, status_code: int, body: dict[str, Any]) -> None:
+            self.status_code = status_code
+            self._body = body
+            self.headers: dict[str, str] = {}
+
+        def json(self) -> dict[str, Any]:
+            return self._body
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                req = httpx.Request("POST", "http://127.0.0.1:9/mcp")
+                resp = httpx.Response(self.status_code, request=req)
+                raise httpx.HTTPStatusError(f"HTTP {self.status_code}", request=req, response=resp)
+
+    # 1. Domain status error channel_unknown fails immediately with zero retries
+    domain_calls = 0
+
+    class _DomainErrClient:
+        is_closed = False
+
+        def close(self) -> None:
+            return None
+
+        def post(self, url: str, headers: dict, json: dict, timeout: float | None = None) -> _FakeResp:
+            nonlocal domain_calls
+            domain_calls += 1
+            return _FakeResp(
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": json.get("id"),
+                    "result": {
+                        "structuredContent": {
+                            "ok": True,
+                            "data": {"status": "error", "response": {"error": "channel_unknown"}},
+                        }
+                    },
+                },
+            )
+
+    wt = rl_mod.WorldToolClient("http://127.0.0.1:9/mcp", "tok", db, max_retries=3, timeout_seconds=1.0, retry_budget_seconds=5.0)
+    wt._initialized = True
+    wt._local.client = _DomainErrClient()
+    with pytest.raises(RuntimeError, match="channel_unknown"):
+        wt.call("teamchat_request_approval", {"channel": "#finance-approvals", "amount": 500})
+    assert domain_calls == 1
+
+    # 2. HTTP 503 transient failure still retries and succeeds on attempt 2
+    transient_calls = 0
+
+    class _TransientThenOkClient:
+        is_closed = False
+
+        def close(self) -> None:
+            return None
+
+        def post(self, url: str, headers: dict, json: dict, timeout: float | None = None) -> _FakeResp:
+            nonlocal transient_calls
+            transient_calls += 1
+            if transient_calls == 1:
+                return _FakeResp(503, {"error": "temporary"})
+            return _FakeResp(200, {"jsonrpc": "2.0", "id": json.get("id"), "result": {"structuredContent": {"ok": True}}})
+
+    wt2 = rl_mod.WorldToolClient("http://127.0.0.1:9/mcp", "tok", db, max_retries=3, timeout_seconds=1.0, retry_budget_seconds=5.0)
+    wt2._initialized = True
+    wt2._local.client = _TransientThenOkClient()
+    assert wt2.call("teamchat_post", {"channel": "#approvals", "text": "hi"}) == {"ok": True}
+    assert transient_calls == 2
+
+
+def test_change_order_smoke_requires_teamchat_post_when_refund_rule_mandates_it() -> None:
+    from harness.discovery.mold import DeliveryKindSpec, Mold, MoldGuardrails, MoldRule, ServiceSpec
+    from harness.orchestrator.app_generator import ProductAppGenerator
+
+    mold_v2 = Mold(
+        product_id="contract-check-shop-v2",
+        version="v2",
+        order_id="check-change-1",
+        run_id="run-v2",
+        client_name="Contract check shop",
+        created_at_virtual_now="2026-01-05T10:00:00Z",
+        overview="Refund with #approvals notification",
+        services=[
+            ServiceSpec(tool_name="helpdesk_get_ticket", description="Get ticket", input_schema={"type": "object", "properties": {"ticket_id": {"type": "string"}}, "required": ["ticket_id"]}),
+            ServiceSpec(tool_name="helpdesk_reply", description="Reply", mutating=True, input_schema={"type": "object", "properties": {"ticket_id": {"type": "string"}, "text": {"type": "string"}}, "required": ["ticket_id", "text"]}),
+            ServiceSpec(tool_name="payments_get", description="Get order", input_schema={"type": "object", "properties": {"order_id": {"type": "string"}}, "required": ["order_id"]}),
+            ServiceSpec(tool_name="payments_refund", description="Refund", mutating=True, input_schema={"type": "object", "properties": {"order_id": {"type": "string"}, "amount": {"type": "integer"}, "reason": {"type": "string"}}, "required": ["order_id", "amount"]}),
+            ServiceSpec(tool_name="teamchat_request_approval", description="Request approval", mutating=True, input_schema={"type": "object", "properties": {"channel": {"type": "string"}, "amount": {"type": "integer"}}, "required": ["channel", "amount"]}),
+            ServiceSpec(tool_name="teamchat_post", description="Post message", mutating=True, input_schema={"type": "object", "properties": {"channel": {"type": "string"}, "text": {"type": "string"}}, "required": ["channel", "text"]}),
+        ],
+        delivery_kinds=[
+            DeliveryKindSpec(kind="ticket.created", description="Ticket", payload_fields=["ticket_id"], source_citation="req", is_default=False, decision_reason="req"),
+            DeliveryKindSpec(kind="approval.decided", description="Approval", payload_fields=["approval_id", "approved"], source_citation="req", is_default=False, decision_reason="req"),
+        ],
+        rules=[
+            MoldRule(id="R1", title="Refund", condition="valid ticket", action="refund paid amount", source_citation="req", is_default=False, decision_reason="req"),
+            MoldRule(id="R3", title="Approval Notification", condition="refund executed", action="Call teamchat_post in #approvals for every refund", formula="post_to_channel('#approvals')", source_citation="req", is_default=False, decision_reason="change order"),
+        ],
+        guardrails=MoldGuardrails(approval_limit=0.0, approval_channel="approvals", is_default=True, source_citation="default", decision_reason="default"),
+    )
+
+    missing_post_code = '''from typing import Any
+from runtime_lib import AppStateDB, WorldToolClient, make_idempotency_key
+
+def handle_delivery(*, request_id: str, kind: str, virtual_now: str, payload: dict[str, Any], mold: dict[str, Any], state_db: AppStateDB, world: WorldToolClient | None) -> tuple[str, str]:
+    if world is None:
+        return ("handled", "offline")
+    if kind == "approval.decided":
+        aid = str(payload.get("approval_id") or "")
+        pending = state_db.get_pending_approval(aid)
+        if not pending or pending.get("status") != "pending":
+            return ("handled", "noop")
+        approved = (payload.get("approved") is True) or (str(payload.get("status") or payload.get("decision") or "").lower() == "approved")
+        if approved:
+            pd = pending.get("payload") or pending
+            world.call("payments_refund", {"order_id": pd["order_id"], "amount": pd["amount"], "reason": "Approved"}, idempotency_key=make_idempotency_key(aid, "refund"))
+        state_db.mark_approval_resolved(aid, "resolved")
+        return ("handled", "done")
+    if kind != "ticket.created":
+        return ("handled", kind)
+    tid = str(payload.get("ticket_id") or "")
+    t = world.call("helpdesk_get_ticket", {"ticket_id": tid})
+    oid = str(payload.get("order_id") or t.get("order_id") or "")
+    if not oid:
+        return ("handled", "missing order")
+    order = world.call("payments_get", {"order_id": oid})
+    amt = int(order.get("remaining") or order.get("paid") or 1000)
+    ch = str((mold.get("guardrails") or {}).get("approval_channel") or "approvals").lstrip("#")
+    resp = world.call("teamchat_request_approval", {"channel": ch, "amount": amt})
+    aid = str(resp.get("approval_id") or resp.get("id") or "")
+    state_db.save_pending_approval(aid, tid, {"order_id": oid, "amount": amt, "ticket_id": tid})
+    return ("deferred", "pending")
+'''
+    err = ProductAppGenerator._smoke_test_policy(missing_post_code, mold_v2)
+    assert err and "teamchat_post" in err
+    hint = ProductAppGenerator._enrich_smoke_feedback(err, mold_v2)
+    assert "teamchat_post" in hint
+
+    with_post_code = missing_post_code.replace(
+        '        state_db.mark_approval_resolved(aid, "resolved")',
+        '            ch = str((mold.get("guardrails") or {}).get("approval_channel") or "approvals").lstrip("#")\n'
+        '            world.call("teamchat_post", {"channel": ch, "text": f"Refunded {pd[\'amount\']} for {pd[\'order_id\']}"}, idempotency_key=make_idempotency_key(aid, "post"))\n'
+        '        state_db.mark_approval_resolved(aid, "resolved")',
+    )
+    assert ProductAppGenerator._smoke_test_policy(with_post_code, mold_v2) is None

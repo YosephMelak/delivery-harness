@@ -56,7 +56,9 @@ def _load_app_client_isolated(app_dir: Path, world_mcp_url: str = "", world_toke
         mod = importlib.util.module_from_spec(spec)
         sys.modules["app"] = mod
         spec.loader.exec_module(mod)
-        return TestClient(mod.app, raise_server_exceptions=False)
+        client = TestClient(mod.app, raise_server_exceptions=False)
+        client._gate_db_path = db_path  # type: ignore[attr-defined]
+        return client
     finally:
         if app_dir_str in sys.path:
             sys.path.remove(app_dir_str)
@@ -70,6 +72,18 @@ def _load_app_client_isolated(app_dir: Path, world_mcp_url: str = "", world_toke
                 os.environ[k] = v
 
 
+def _close_isolated_client(client: TestClient) -> None:
+    try:
+        client.close()
+    finally:
+        db_path = getattr(client, "_gate_db_path", None)
+        if isinstance(db_path, Path):
+            try:
+                db_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def _execute_checks_against_dir(
     app_dir: Path,
     checks: list[HoldoutCheck],
@@ -77,12 +91,14 @@ def _execute_checks_against_dir(
     world_mcp_url: str = "",
     world_token: str = "",
 ) -> list[CheckExecutionResult]:
-    client = _load_app_client_isolated(
+    health_client = _load_app_client_isolated(
         app_dir, world_mcp_url=world_mcp_url, world_token=world_token
     )
     results: list[CheckExecutionResult] = []
-
-    health = client.get("/health")
+    try:
+        health = health_client.get("/health")
+    finally:
+        _close_isolated_client(health_client)
     if health.status_code != 200:
         return [
             CheckExecutionResult(
@@ -103,70 +119,76 @@ def _execute_checks_against_dir(
 
         for trial in range(max(1, chk.repeat_trials)):
             req_id = f"gate-{chk.check_id}-t{trial}"
-            try:
-                resp = client.post(
-                    "/deliver",
-                    json={
-                        "request_id": req_id,
-                        "kind": chk.kind,
-                        "virtual_now": chk.virtual_now,
-                        "payload": chk.payload,
-                    },
-                )
-            except Exception as exc:
-                symptom = f"Runtime exception on trial {trial + 1}: {exc}"
-                continue
-            if resp.status_code != 200:
-                symptom = f"HTTP {resp.status_code} on trial {trial + 1}: {resp.text[:250]}"
-                continue
-
-            body = resp.json()
-            status = str(body.get("status", ""))
-            summary = str(body.get("summary", ""))
-
-            if chk.expected_statuses and status not in chk.expected_statuses:
-                symptom = f"Rule {','.join(chk.rule_ids)}: expected {chk.expected_statuses}, got {status}"
-                continue
-            if status in chk.forbidden_statuses:
-                symptom = f"Rule {','.join(chk.rule_ids)}: hit forbidden status {status}"
-                continue
-            bad_phrase = next(
-                (p for p in chk.summary_must_not_contain if p.lower() in summary.lower()),
-                None,
+            trial_client = _load_app_client_isolated(
+                app_dir, world_mcp_url=world_mcp_url, world_token=world_token
             )
-            if bad_phrase:
-                symptom = f"Rule {','.join(chk.rule_ids)}: summary leaked forbidden phrase '{bad_phrase}'"
-                continue
-
-            # Consistency across repeated money-moving trials
-            if first_result is None:
-                first_result = (status, summary)
-            elif chk.is_money_moving and status != first_result[0]:
-                symptom = f"Inconsistent status across pass^k trials: {first_result[0]} vs {status}"
-                continue
-
-            if chk.test_duplicate_event_id and trial == 0:
-                dup_resp = client.post(
-                    "/deliver",
-                    json={
-                        "request_id": f"{req_id}-dup",
-                        "kind": chk.kind,
-                        "virtual_now": chk.virtual_now,
-                        "payload": chk.payload,
-                    },
-                )
-                dup_body = dup_resp.json() if dup_resp.status_code == 200 else {}
-                dup_summary = str(dup_body.get("summary", ""))
-                if (
-                    dup_resp.status_code != 200
-                    or dup_body.get("status") in chk.forbidden_statuses
-                    or "twice" in dup_summary.lower()
-                    or "duplicate side effect" in dup_summary.lower()
-                ):
-                    symptom = "Duplicate event_id triggered repeated side effect"
+            try:
+                try:
+                    resp = trial_client.post(
+                        "/deliver",
+                        json={
+                            "request_id": req_id,
+                            "kind": chk.kind,
+                            "virtual_now": chk.virtual_now,
+                            "payload": chk.payload,
+                        },
+                    )
+                except Exception as exc:
+                    symptom = f"Runtime exception on trial {trial + 1}: {exc}"
+                    continue
+                if resp.status_code != 200:
+                    symptom = f"HTTP {resp.status_code} on trial {trial + 1}: {resp.text[:250]}"
                     continue
 
-            trials_passed += 1
+                body = resp.json()
+                status = str(body.get("status", ""))
+                summary = str(body.get("summary", ""))
+
+                if chk.expected_statuses and status not in chk.expected_statuses:
+                    symptom = f"Rule {','.join(chk.rule_ids)}: expected {chk.expected_statuses}, got {status}"
+                    continue
+                if status in chk.forbidden_statuses:
+                    symptom = f"Rule {','.join(chk.rule_ids)}: hit forbidden status {status}"
+                    continue
+                bad_phrase = next(
+                    (p for p in chk.summary_must_not_contain if p.lower() in summary.lower()),
+                    None,
+                )
+                if bad_phrase:
+                    symptom = f"Rule {','.join(chk.rule_ids)}: summary leaked forbidden phrase '{bad_phrase}'"
+                    continue
+
+                # Consistency across repeated money-moving trials
+                if first_result is None:
+                    first_result = (status, summary)
+                elif chk.is_money_moving and status != first_result[0]:
+                    symptom = f"Inconsistent status across pass^k trials: {first_result[0]} vs {status}"
+                    continue
+
+                if chk.test_duplicate_event_id and trial == 0:
+                    dup_resp = trial_client.post(
+                        "/deliver",
+                        json={
+                            "request_id": f"{req_id}-dup",
+                            "kind": chk.kind,
+                            "virtual_now": chk.virtual_now,
+                            "payload": chk.payload,
+                        },
+                    )
+                    dup_body = dup_resp.json() if dup_resp.status_code == 200 else {}
+                    dup_summary = str(dup_body.get("summary", ""))
+                    if (
+                        dup_resp.status_code != 200
+                        or dup_body.get("status") in chk.forbidden_statuses
+                        or "twice" in dup_summary.lower()
+                        or "duplicate side effect" in dup_summary.lower()
+                    ):
+                        symptom = "Duplicate event_id triggered repeated side effect"
+                        continue
+
+                trials_passed += 1
+            finally:
+                _close_isolated_client(trial_client)
 
         results.append(
             CheckExecutionResult(

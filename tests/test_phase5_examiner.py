@@ -632,3 +632,64 @@ async def test_examiner_generalizes_to_non_ticket_domain_and_records_rule_mutant
 
     suite = json.loads((checks_dir / "suites" / "friday-billing-v1" / "v1" / "checks.json").read_text(encoding="utf-8"))
     assert any(c["kind"] == "schedule.nightly_close" for c in suite)
+
+
+def test_gate_pass_k_trials_isolate_ticket_dedupe_state(tmp_path: Path) -> None:
+    from harness.discovery.mold import write_mold_files
+    from harness.examiner.gate import _execute_checks_against_dir
+    from harness.examiner.models import HoldoutCheck
+    from harness.examiner.mutation import run_mutation_suite
+    from harness.orchestrator.app_generator import APP_PY, RUNTIME_LIB_PY
+
+    mold = _sample_mold()
+    product_dir = tmp_path / "product"
+    product_dir.mkdir(parents=True, exist_ok=True)
+    write_mold_files(mold, product_dir)
+    (product_dir / "runtime_lib.py").write_text(RUNTIME_LIB_PY, encoding="utf-8")
+    (product_dir / "app.py").write_text(APP_PY, encoding="utf-8")
+    # Returns 'deferred' on first ticket delivery, and 'handled' on duplicate ticket:{id}
+    (product_dir / "policy.py").write_text(
+        "_SEEN_MEM = set()\n"
+        "def handle_delivery(*, request_id, kind, virtual_now, payload, mold, state_db, world):\n"
+        "    tid = str((payload or {}).get('ticket_id') or '')\n"
+        "    key = f'ticket:{tid}'\n"
+        "    if tid and (key in _SEEN_MEM or state_db.get_event_result(key) is not None):\n"
+        "        return 'handled', f'duplicate {key} skipped'\n"
+        "    if tid:\n"
+        "        _SEEN_MEM.add(key)\n"
+        "        state_db.save_event_result(key, {'status': 'deferred', 'summary': 'awaiting approval'})\n"
+        "    return 'deferred', 'awaiting approval'\n",
+        encoding="utf-8",
+    )
+
+    chk = HoldoutCheck(
+        check_id="chk_money_approval_dedupe",
+        rule_ids=["R1"],
+        title="Money check with repeat_trials=3",
+        kind="ticket.created",
+        virtual_now="2026-12-14T10:00:00Z",
+        payload={"ticket_id": "holdout-dedupe-1"},
+        expected_statuses=["handled", "deferred"],
+        forbidden_statuses=["rejected"],
+        is_money_moving=True,
+        repeat_trials=3,
+        test_duplicate_event_id=True,
+    )
+
+    results = _execute_checks_against_dir(product_dir, [chk])
+    assert len(results) == 1
+    assert results[0].passed is True, results[0]
+    assert results[0].trials_run == 3
+    assert results[0].trials_passed == 3
+
+    mut_results = run_mutation_suite(
+        repo_dir=product_dir,
+        checks_dir=tmp_path / "checks",
+        product_id=mold.product_id,
+        version=mold.version,
+        checks=[chk],
+        suite_runner=lambda mdir, chks: [
+            (r.check_id, r.passed) for r in _execute_checks_against_dir(mdir, chks)
+        ],
+    )
+    assert any(m.killed for m in mut_results)

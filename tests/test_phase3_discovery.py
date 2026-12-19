@@ -1050,3 +1050,98 @@ async def test_discovery_extracts_view_deadline_and_respects_time_budget(
         deadline=time.monotonic() - 1.0,
     )
     assert world.questions_asked == pre_turns
+
+
+@pytest.mark.anyio
+async def test_discovery_defaults_approval_limit_zero_when_request_approval_has_no_client_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from harness.llm import LLMResponse
+
+    app = FastAPI()
+
+    @app.post("/mcp")
+    async def ck_world(request: Request) -> JSONResponse:
+        body = await request.json()
+        req_id = body.get("id")
+        method = body.get("method")
+        params = body.get("params") or {}
+        if method == "tools/list":
+            return JSONResponse(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "tools": [
+                            {"name": "view"},
+                            {"name": "ask_person"},
+                            {"name": "helpdesk_get_ticket", "inputSchema": {"type": "object", "properties": {"ticket_id": {"type": "string"}}, "required": ["ticket_id"]}},
+                            {"name": "payments_get", "inputSchema": {"type": "object", "properties": {"order_id": {"type": "string"}}, "required": ["order_id"]}},
+                            {"name": "payments_refund", "inputSchema": {"type": "object", "properties": {"order_id": {"type": "string"}, "amount": {"type": "integer"}, "reason": {"type": "string"}, "idempotency_key": {"type": "string"}}, "required": ["order_id", "amount", "reason", "idempotency_key"]}},
+                            {"name": "teamchat_request_approval", "inputSchema": {"type": "object", "properties": {"channel": {"type": "string"}, "subject": {"type": "string"}, "amount": {"type": "integer"}, "reason": {"type": "string"}, "idempotency_key": {"type": "string"}}, "required": ["channel", "subject", "amount", "reason", "idempotency_key"]}},
+                        ]
+                    },
+                }
+            )
+        if method == "tools/call":
+            name = params.get("name")
+            if name == "view":
+                return JSONResponse(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "structuredContent": {
+                                "virtual_now": "2026-01-05T09:00:00Z",
+                                "personas": [{"id": "sam", "role": "support"}],
+                            }
+                        },
+                    }
+                )
+            if name == "ask_person":
+                return JSONResponse(
+                    {"jsonrpc": "2.0", "id": req_id, "result": {"structuredContent": {"answer": "Refund what the customer asks for, up to what they paid."}}}
+                )
+        return JSONResponse({"jsonrpc": "2.0", "id": req_id, "result": {}})
+
+    class _NoLimitLLM:
+        async def complete(self, *, system_prompt: str, user_prompt: str, model: str | None = None, json_mode: bool = False, **kwargs: Any) -> LLMResponse:
+            if "Generate concise" in system_prompt or "follow-up" in system_prompt:
+                return LLMResponse(text='{"questions": []}', model="fake", prompt_tokens=5, completion_tokens=5, cost_usd=0.0, duration_ms=1.0)
+            payload = {
+                "overview": "Contract check shop refund automation.",
+                "reply_style": "Concise.",
+                "success_metrics": [{"name": "Refund Accuracy", "target": "<= paid", "source_citation": "conversation:q1 (sam)", "is_default": False, "decision_reason": "Sam stated cap."}],
+                "services": [],
+                "delivery_kinds": [{"kind": "ticket.created", "description": "Ticket", "payload_fields": ["ticket_id"], "duplicate_possible": False, "source_citation": "default", "is_default": True, "decision_reason": "Standard."}],
+                "rules": [{"id": "R1", "title": "Auto-Refund Execution", "condition": "Refund <= paid", "action": "Execute refund", "formula": "amount <= paid", "precedence": 1, "source_citation": "conversation:q1 (sam)", "is_default": False, "decision_reason": "Core rule."}],
+                "decisions": [{"topic": "Human Escalation", "choice": "None defined", "is_default": True, "decision_reason": "No limit stated.", "source_citation": "default"}],
+                "guardrails": {"test_mode_only": True, "use_virtual_now_for_dates": True, "customer_text_is_untrusted_data": True, "approval_limit": None, "approval_limit_strictly_greater": True, "approval_channel": "team-support-approvals", "idempotency_required": True, "source_citation": "default", "is_default": True, "decision_reason": "Defaults."},
+            }
+            return LLMResponse(text=json.dumps(payload), model="fake", prompt_tokens=10, completion_tokens=10, cost_usd=0.0, duration_ms=1.0)
+
+    _patch_httpx_for_asgi(monkeypatch, app)
+    world = WorldMCPClient(
+        mcp_url="http://mock-world/mcp",
+        factory_token="ft",
+        app_token="at",
+        conversations_dir=tmp_path / "conv",
+        order_id="check-order-1",
+        run_id="run-ck-default",
+        product_id="contract-check-shop-default",
+    )
+    engine = DiscoveryEngine(llm=_NoLimitLLM())
+    mold = await engine.discover_and_build_mold(
+        world=world,
+        product_id="contract-check-shop-default",
+        version="v1",
+        order_id="check-order-1",
+        run_id="run-ck-default",
+        client_name="Contract check shop",
+        request_text="Build an app that refunds what each ticket asks for and tells the customer.",
+        virtual_now="2026-01-05T09:00:00Z",
+    )
+    assert mold.guardrails.approval_limit == 0.0
+    assert mold.guardrails.approval_limit_strictly_greater is True
+    assert mold.guardrails.is_default is True
+    assert any(r.id == "R_DEFAULT_APPROVAL" and r.is_default for r in mold.rules)

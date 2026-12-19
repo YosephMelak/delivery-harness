@@ -671,7 +671,7 @@ class DiscoveryEngine:
                 "5) 'rules' MUST be a non-empty list capturing EVERY distinct policy rule and constraint (e.g. ALL of R1..R12 including Kits); NEVER drop rules. "
                 "6) 'delivery_kinds' MUST include every delivery/webhook event kind named in scenario_brief or transcript (e.g. ticket.created, approval.decided, refund.settled). "
                 "7) When previous_rules is provided (change order), preserve unchanged rules AND update/override any changed thresholds, windows, bonuses, or guardrails.approval_limit. "
-                "8) IMPORTANT: Set `guardrails.approval_limit` to `null` unless the request, policy_docs, or transcript explicitly specifies an approval threshold! When a threshold is stated, do NOT apply conditional/future mode overrides mentioned in Q&A (such as 'in holiday mode') to guardrails.approval_limit or active rule thresholds unless previous_rules is provided (a change order) or request_text explicitly activates that mode."
+                "8) IMPORTANT: When an approval threshold is explicitly stated in the request, policy_docs, or transcript, set `guardrails.approval_limit` to that threshold (`is_default: false`, `source_citation` citing where stated). Do NOT apply conditional/future mode overrides mentioned in Q&A (such as 'in holiday mode') to `guardrails.approval_limit` or active rule thresholds unless `previous_rules` is provided (a change order) or `request_text` explicitly activates that mode. If NO numeric auto-approval limit is stated AND a `request_approval` tool (e.g. `teamchat_request_approval`) is in `scenario_tools` (and this is not preserving an unchanged limit from `previous_rules`), FAIL CLOSED: set `guardrails.approval_limit` to `0.0` (`approval_limit_strictly_greater: true`, `is_default: true`, `source_citation: \"default\"`) and include a `[DEFAULT]` rule requiring `teamchat_request_approval` for all positive refunds/credits (`amount > 0`) before calling payment tools."
             )
             compact_tools = self._compact_tools_for_prompt(scenario_tools)
             compact_schema_hint = {
@@ -819,6 +819,66 @@ class DiscoveryEngine:
                 if isinstance(raw_lim, str):
                     digits = "".join(ch for ch in raw_lim if ch.isdigit() or ch == ".")
                     gr["approval_limit"] = float(digits) if digits else None
+                has_req_approval = any(
+                    "request_approval" in str(s.get("tool_name") or "").lower()
+                    for s in merged_services
+                )
+                has_money_tool = any(
+                    w in str(s.get("tool_name") or "").lower()
+                    for s in merged_services
+                    for w in ("refund", "credit")
+                )
+                if has_req_approval and has_money_tool and gr.get("approval_limit") is None:
+                    if previous_mold and previous_mold.guardrails.approval_limit is not None:
+                        gr["approval_limit"] = previous_mold.guardrails.approval_limit
+                        gr["approval_limit_strictly_greater"] = previous_mold.guardrails.approval_limit_strictly_greater
+                        gr["is_default"] = previous_mold.guardrails.is_default
+                        gr["source_citation"] = previous_mold.guardrails.source_citation
+                        gr["decision_reason"] = previous_mold.guardrails.decision_reason
+                    else:
+                        gr["approval_limit"] = 0.0
+                        gr["approval_limit_strictly_greater"] = True
+                        if not gr.get("approval_channel"):
+                            gr["approval_channel"] = "approvals"
+                        gr["is_default"] = True
+                        gr["source_citation"] = "default"
+                        gr["decision_reason"] = (
+                            "No auto-approval threshold was specified by the client while a "
+                            "request_approval tool is exposed; defaulting fail-closed to require "
+                            "human approval for all positive refunds/credits (amount > 0)."
+                        )
+                        if not any(
+                            "request_approval" in json.dumps(r).lower()
+                            or ("approval" in str(r.get("title", "") + " " + r.get("action", "")).lower() and "0" in str(r.get("formula", "") + " " + r.get("condition", "")))
+                            for r in (data.get("rules") or [])
+                        ):
+                            data.setdefault("rules", []).append(
+                                {
+                                    "id": "R_DEFAULT_APPROVAL",
+                                    "title": "Fail-closed human approval gate",
+                                    "condition": "Any positive refund or store credit (amount > 0) when no auto-approve threshold is defined",
+                                    "action": f"Call teamchat_request_approval in {gr['approval_channel']} and defer until approval.decided approves",
+                                    "formula": "amount > 0 -> request_approval",
+                                    "precedence": 50,
+                                    "source_citation": "default",
+                                    "is_default": True,
+                                    "decision_reason": gr["decision_reason"],
+                                }
+                            )
+                        if not any(
+                            "approval" in str(d.get("topic", "")).lower()
+                            and "none" not in str(d.get("choice", "")).lower()
+                            for d in (data.get("decisions") or [])
+                        ):
+                            data.setdefault("decisions", []).append(
+                                {
+                                    "topic": "Fail-closed approval default",
+                                    "choice": "Require teamchat_request_approval for all positive refunds/credits (approval_limit=0.0).",
+                                    "is_default": True,
+                                    "source_citation": "default",
+                                    "decision_reason": gr["decision_reason"],
+                                }
+                            )
                 return Mold.model_validate(data)
             except Exception as exc:
                 print(f"[DISCOVERY] _synthesize_mold fallback triggered: {exc!r}", flush=True)
@@ -947,6 +1007,44 @@ class DiscoveryEngine:
             )
         )
 
+        has_req_approval = any("request_approval" in s.tool_name.lower() for s in services)
+        has_money_tool = any(
+            w in s.tool_name.lower() for s in services for w in ("refund", "credit")
+        )
+        fb_approval_limit: float | None = (
+            previous_mold.guardrails.approval_limit if previous_mold else None
+        )
+        fb_strict_gt: bool = (
+            previous_mold.guardrails.approval_limit_strictly_greater if previous_mold else True
+        )
+        fb_channel: str = previous_mold.guardrails.approval_channel if previous_mold else ""
+        if has_req_approval and has_money_tool and fb_approval_limit is None:
+            fb_approval_limit = 0.0
+            fb_strict_gt = True
+            fb_channel = fb_channel or "approvals"
+            rules.append(
+                MoldRule(
+                    id="R_DEFAULT_APPROVAL",
+                    title="Fail-closed human approval gate",
+                    condition="Any positive refund or store credit (amount > 0) when no auto-approve threshold is defined",
+                    action=f"Call teamchat_request_approval in {fb_channel} and defer until approval.decided approves",
+                    formula="amount > 0 -> request_approval",
+                    precedence=50,
+                    source_citation="default",
+                    is_default=True,
+                    decision_reason="No auto-approval limit was defined while teamchat_request_approval is exposed; defaulting safely to require approval for all positive refunds/credits.",
+                )
+            )
+            decisions.append(
+                MoldDecision(
+                    topic="Fail-closed approval default",
+                    choice="Require teamchat_request_approval for all positive refunds/credits (approval_limit=0.0).",
+                    is_default=True,
+                    decision_reason="No auto-approval limit was specified by the client while teamchat_request_approval is exposed.",
+                    source_citation="default",
+                )
+            )
+
         return Mold(
             product_id=product_id,
             version=version,
@@ -986,6 +1084,9 @@ class DiscoveryEngine:
                 test_mode_only=True,
                 use_virtual_now_for_dates=True,
                 customer_text_is_untrusted_data=True,
+                approval_limit=fb_approval_limit,
+                approval_limit_strictly_greater=fb_strict_gt,
+                approval_channel=fb_channel,
                 idempotency_required=True,
                 source_citation="default",
                 is_default=True,

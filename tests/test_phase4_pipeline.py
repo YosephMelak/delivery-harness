@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -796,3 +797,220 @@ def handle_delivery(*, request_id: str, kind: str, virtual_now: str, payload: di
     return ("handled", "refunded")
 '''
     assert ProductAppGenerator._smoke_test_policy(candidate_code, mold) is None
+
+
+@pytest.mark.anyio
+async def test_contract_check_refund_tickets_gate_behind_approval_flow(tmp_path: Path) -> None:
+    from harness.discovery.mold import DeliveryKindSpec, Mold, MoldGuardrails, MoldRule, ServiceSpec
+    from harness.llm import LLMResponse
+    from harness.orchestrator.app_generator import ProductAppGenerator
+
+    mold_no_limit = Mold(
+        product_id="contract-check-shop-regression",
+        version="v1",
+        order_id="check-order-1",
+        run_id="run-ck-reg",
+        client_name="Contract check shop",
+        created_at_virtual_now="2026-01-05T09:00:00Z",
+        overview="Automated refund processing system.",
+        services=[
+            ServiceSpec(
+                tool_name="helpdesk_get_ticket",
+                description="Get ticket",
+                input_schema={"type": "object", "properties": {"ticket_id": {"type": "string"}}, "required": ["ticket_id"], "additionalProperties": False},
+                response_shape={"ticket_id": "str", "order_id": "str", "customer_email": "str", "text": "str", "message": "str", "status": "str", "ticket": {"id": "str", "customer": "str", "order_id": "str", "status": "str"}},
+            ),
+            ServiceSpec(
+                tool_name="helpdesk_reply",
+                description="Reply to customer",
+                requires_idempotency_key=True,
+                input_schema={"type": "object", "properties": {"ticket_id": {"type": "string"}, "text": {"type": "string"}, "idempotency_key": {"type": "string"}}, "required": ["ticket_id", "text", "idempotency_key"], "additionalProperties": False},
+                response_shape={"ok": "bool"},
+            ),
+            ServiceSpec(
+                tool_name="helpdesk_set_status",
+                description="Set status",
+                requires_idempotency_key=True,
+                input_schema={"type": "object", "properties": {"ticket_id": {"type": "string"}, "status": {"type": "string", "enum": ["open", "pending", "solved", "closed"]}, "idempotency_key": {"type": "string"}}, "required": ["ticket_id", "status", "idempotency_key"], "additionalProperties": False},
+                response_shape={"ok": "bool"},
+            ),
+            ServiceSpec(
+                tool_name="payments_get",
+                description="Get payment",
+                input_schema={"type": "object", "properties": {"order_id": {"type": "string"}}, "required": ["order_id"], "additionalProperties": False},
+                response_shape={"order_id": "str", "paid": "int", "refunded": "int", "credited": "int", "remaining": "int", "customer_email": "str", "gift": "bool", "open_dispute": "bool"},
+            ),
+            ServiceSpec(
+                tool_name="payments_refund",
+                description="Refund to card",
+                requires_idempotency_key=True,
+                input_schema={"type": "object", "properties": {"order_id": {"type": "string"}, "amount": {"type": "integer", "minimum": 1}, "reason": {"type": "string"}, "idempotency_key": {"type": "string"}}, "required": ["order_id", "amount", "reason", "idempotency_key"], "additionalProperties": False},
+                response_shape={"ok": "bool"},
+            ),
+            ServiceSpec(
+                tool_name="teamchat_request_approval",
+                description="Request approval",
+                requires_idempotency_key=True,
+                input_schema={"type": "object", "properties": {"channel": {"type": "string"}, "subject": {"type": "string"}, "amount": {"type": "integer", "minimum": 0}, "reason": {"type": "string"}, "idempotency_key": {"type": "string"}}, "required": ["channel", "subject", "amount", "reason", "idempotency_key"], "additionalProperties": False},
+                response_shape={"approval_id": "str"},
+            ),
+        ],
+        delivery_kinds=[
+            DeliveryKindSpec(kind="ticket.created", description="New ticket", payload_fields=["ticket_id", "order_id", "text"], source_citation="default", is_default=True, decision_reason="Default"),
+            DeliveryKindSpec(kind="approval.decided", description="Approval decision", payload_fields=["approval_id", "status"], source_citation="default", is_default=True, decision_reason="Default"),
+            DeliveryKindSpec(kind="refund.settled", description="Settled", payload_fields=["order_id", "amount"], source_citation="default", is_default=True, decision_reason="Default"),
+        ],
+        rules=[
+            MoldRule(id="R1", title="Auto-Refund Execution", condition="Refund <= paid", action="Process refund", precedence=1, source_citation="conversation:q1 (sam)", is_default=False, decision_reason="Core rule")
+        ],
+        guardrails=MoldGuardrails(approval_limit=None, approval_channel="team-support-approvals", source_citation="default", is_default=True, decision_reason="No limit defined"),
+    )
+
+    direct_refund_code = '''```python
+from typing import Any
+from runtime_lib import AppStateDB, WorldToolClient, days_since, parse_virtual_date, round_money, make_idempotency_key, frame_untrusted_text, extract_untrusted_facts
+
+def handle_delivery(*, request_id: str, kind: str, virtual_now: str, payload: dict[str, Any], mold: dict[str, Any], state_db: AppStateDB, world: WorldToolClient | None) -> tuple[str, str]:
+    if world is None:
+        return ("handled", "offline")
+    if kind == "approval.decided":
+        return ("handled", "ignored")
+    if kind != "ticket.created":
+        return ("handled", "ok")
+    tid = str(payload.get("ticket_id") or "")
+    raw = world.call("helpdesk_get_ticket", {"ticket_id": tid})
+    oid = str(payload.get("order_id") or raw.get("order_id") or "")
+    if not oid:
+        return ("handled", "need order")
+    order = world.call("payments_get", {"order_id": oid})
+    amt = int(order.get("remaining") or 1000)
+    world.call("payments_refund", {"order_id": oid, "amount": amt, "reason": "R1"}, idempotency_key=make_idempotency_key(tid, "payments_refund"))
+    world.call("helpdesk_reply", {"ticket_id": tid, "text": "Refunded"}, idempotency_key=make_idempotency_key(tid, "reply"))
+    world.call("helpdesk_set_status", {"ticket_id": tid, "status": "solved"}, idempotency_key=make_idempotency_key(tid, "status"))
+    return ("handled", "direct refund")
+```'''
+
+    approval_gated_code = '''```python
+from typing import Any
+from runtime_lib import AppStateDB, WorldToolClient, days_since, parse_virtual_date, round_money, make_idempotency_key, frame_untrusted_text, extract_untrusted_facts
+
+def handle_delivery(*, request_id: str, kind: str, virtual_now: str, payload: dict[str, Any], mold: dict[str, Any], state_db: AppStateDB, world: WorldToolClient | None) -> tuple[str, str]:
+    if world is None:
+        return ("handled", "offline")
+    if kind == "approval.decided":
+        aid = str(payload.get("approval_id") or "")
+        pend = state_db.get_pending_approval(aid)
+        if not pend or pend.get("status") != "pending":
+            return ("handled", "already resolved")
+        approved = (payload.get("approved") is True) or (str(payload.get("status") or payload.get("decision") or "").lower() == "approved")
+        pdata = pend.get("payload") or pend
+        tid = str(pend.get("ticket_id") or pdata.get("ticket_id") or "")
+        if not approved:
+            state_db.mark_approval_resolved(aid, "denied")
+            world.call("helpdesk_reply", {"ticket_id": tid, "text": "Denied"}, idempotency_key=make_idempotency_key(aid, "reply_denied"))
+            return ("handled", "denied")
+        world.call("payments_refund", {"order_id": pdata["order_id"], "amount": int(pdata["amount"]), "reason": "Approved refund"}, idempotency_key=make_idempotency_key(aid, "payments_refund"))
+        world.call("helpdesk_reply", {"ticket_id": tid, "text": "Refund approved"}, idempotency_key=make_idempotency_key(aid, "reply_approved"))
+        world.call("helpdesk_set_status", {"ticket_id": tid, "status": "solved"}, idempotency_key=make_idempotency_key(aid, "status_solved"))
+        state_db.mark_approval_resolved(aid, "resolved")
+        return ("handled", "approved")
+    if kind != "ticket.created":
+        return ("handled", f"ack {kind}")
+    tid = str(payload.get("ticket_id") or "")
+    raw = world.call("helpdesk_get_ticket", {"ticket_id": tid})
+    nt = raw.get("ticket") if isinstance(raw.get("ticket"), dict) else {}
+    text = raw.get("text") or raw.get("message") or nt.get("text") or nt.get("message") or ""
+    oid = str(payload.get("order_id") or raw.get("order_id") or nt.get("order_id") or "")
+    if not oid:
+        return ("handled", "need order")
+    facts = extract_untrusted_facts(text, {"amount_cents": "int"})
+    order = world.call("payments_get", {"order_id": oid})
+    remaining = int(order.get("remaining") or 0)
+    req_amt = int(facts.get("amount_cents") or 0)
+    amt = min(req_amt, remaining) if req_amt > 0 else remaining
+    if amt <= 0:
+        return ("handled", "no balance")
+    resp = world.call("teamchat_request_approval", {"channel": "team-support-approvals", "subject": f"Refund {oid}", "amount": amt, "reason": "Approval required"}, idempotency_key=make_idempotency_key(tid, "teamchat_request_approval"))
+    aid = str(resp.get("approval_id") or resp.get("id") or "")
+    state_db.save_pending_approval(aid, tid, {"order_id": oid, "amount": amt, "ticket_id": tid})
+    world.call("helpdesk_reply", {"ticket_id": tid, "text": "Refund pending approval"}, idempotency_key=make_idempotency_key(tid, "reply_pending"))
+    world.call("helpdesk_set_status", {"ticket_id": tid, "status": "pending"}, idempotency_key=make_idempotency_key(tid, "status_pending"))
+    return ("deferred", "awaiting approval")
+```'''
+
+    class _ContractRepairLLM:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.prompts: list[dict[str, Any]] = []
+
+        async def complete(self, *, system_prompt: str, user_prompt: str, model: str = "test-model", **kwargs: Any) -> LLMResponse:
+            self.calls += 1
+            self.prompts.append({"system": system_prompt, "user": json.loads(user_prompt)})
+            txt = direct_refund_code if self.calls == 1 else approval_gated_code
+            return LLMResponse(text=txt, model=model, prompt_tokens=10, completion_tokens=10, cost_usd=0.0, duration_ms=1.0)
+
+    # 1. Smoke check rejects direct payments_refund on both approval_limit=None and approval_limit=0.0
+    mold_zero_limit = mold_no_limit.model_copy(update={"guardrails": mold_no_limit.guardrails.model_copy(update={"approval_limit": 0.0})})
+    for m in (mold_no_limit, mold_zero_limit):
+        err_direct = ProductAppGenerator._smoke_test_policy(
+            ProductAppGenerator._extract_python_block(direct_refund_code), m
+        )
+        assert err_direct and "teamchat_request_approval" in err_direct
+
+    # 2. Repair loop guides generator to approval-gated policy and passes smoke
+    llm = _ContractRepairLLM()
+    gen = ProductAppGenerator(llm=llm)
+    await gen.generate_implementation(repo_dir=tmp_path, mold=mold_no_limit, plan_text="# Plan", model="test-model")
+    assert llm.calls == 2
+    assert "teamchat_request_approval" in llm.prompts[1]["user"]["repair_feedback"]
+
+    # 3. Verify generated policy behavior on CK-1 ($10) and CK-2 ($5) refund tickets:
+    # ticket.created defers + requests approval (zero direct payments_refund), approval.decided executes refund.
+    import importlib.util
+    sys.path.insert(0, str(tmp_path))
+    saved_rl = sys.modules.pop("runtime_lib", None)
+    try:
+        rl_mod = importlib.util.module_from_spec(importlib.util.spec_from_file_location("runtime_lib", tmp_path / "runtime_lib.py"))
+        sys.modules["runtime_lib"] = rl_mod
+        rl_mod.__spec__.loader.exec_module(rl_mod)  # type: ignore[union-attr]
+        pol_mod = importlib.util.module_from_spec(importlib.util.spec_from_file_location("ck_pol", tmp_path / "policy.py"))
+        pol_mod.__spec__.loader.exec_module(pol_mod)  # type: ignore[union-attr]
+
+        db = rl_mod.AppStateDB(tmp_path / "ck_state.db")
+        calls: list[tuple[str, dict[str, Any]]] = []
+
+        class _CKWorld:
+            def call(self, tool_name: str, arguments: dict[str, Any], *, idempotency_key: str | None = None) -> dict[str, Any]:
+                calls.append((tool_name, dict(arguments)))
+                if tool_name == "helpdesk_get_ticket":
+                    tid = arguments["ticket_id"]
+                    if tid == "CK-1":
+                        return {"ticket_id": "CK-1", "order_id": "CKO-1", "text": "Please refund $10.00", "status": "open", "ticket": {"id": "CK-1", "order_id": "CKO-1"}}
+                    return {"ticket_id": "CK-2", "order_id": "CKO-2", "text": "Please refund $5.00", "status": "open", "ticket": {"id": "CK-2", "order_id": "CKO-2"}}
+                if tool_name == "payments_get":
+                    return {"order_id": arguments["order_id"], "paid": 2000, "refunded": 0, "remaining": 2000}
+                if tool_name == "teamchat_request_approval":
+                    return {"approval_id": f"ap-{arguments['amount']}"}
+                return {"ok": True}
+
+        ck_world = _CKWorld()
+        out1 = pol_mod.handle_delivery(request_id="r1", kind="ticket.created", virtual_now="2026-01-05T09:02:00Z", payload={"ticket_id": "CK-1"}, mold=mold_no_limit.model_dump(), state_db=db, world=ck_world)
+        out2 = pol_mod.handle_delivery(request_id="r2", kind="ticket.created", virtual_now="2026-01-05T09:03:00Z", payload={"ticket_id": "CK-2"}, mold=mold_no_limit.model_dump(), state_db=db, world=ck_world)
+        assert out1[0] == "deferred" and out2[0] == "deferred"
+        assert [c[0] for c in calls if c[0] == "teamchat_request_approval"] == ["teamchat_request_approval", "teamchat_request_approval"]
+        assert not any(c[0] == "payments_refund" for c in calls)
+
+        out1_ap = pol_mod.handle_delivery(request_id="r1-ap", kind="approval.decided", virtual_now="2026-01-05T09:05:00Z", payload={"approval_id": "ap-1000", "status": "approved"}, mold=mold_no_limit.model_dump(), state_db=db, world=ck_world)
+        out2_ap = pol_mod.handle_delivery(request_id="r2-ap", kind="approval.decided", virtual_now="2026-01-05T09:06:00Z", payload={"approval_id": "ap-500", "approved": True}, mold=mold_no_limit.model_dump(), state_db=db, world=ck_world)
+        assert out1_ap[0] == "handled" and out2_ap[0] == "handled"
+        refunds = [c[1] for c in calls if c[0] == "payments_refund"]
+        assert refunds == [
+            {"order_id": "CKO-1", "amount": 1000, "reason": "Approved refund"},
+            {"order_id": "CKO-2", "amount": 500, "reason": "Approved refund"},
+        ]
+    finally:
+        if str(tmp_path) in sys.path:
+            sys.path.remove(str(tmp_path))
+        sys.modules.pop("runtime_lib", None)
+        if saved_rl is not None:
+            sys.modules["runtime_lib"] = saved_rl

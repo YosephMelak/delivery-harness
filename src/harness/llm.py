@@ -213,10 +213,10 @@ class GatewayLLMClient:
                             _fallback_tier=next_tier,
                         )
                     raise
-                if res.status_code in (404, 429, 502, 503, 504):
+                if res.status_code in (404, 413, 429, 502, 503, 504):
                     nxt = self._next_openai_fallback(base_url, _fallback_tier)
                     has_fallback = nxt is not None
-                    if res.status_code != 404:
+                    if res.status_code not in (404, 413):
                         wait_s = 2.0 * (2**attempt)
                         raw_retry = res.headers.get("retry-after")
                         if raw_retry:

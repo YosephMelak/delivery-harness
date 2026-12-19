@@ -846,6 +846,120 @@ async def test_gateway_llm_client_openrouter_failure_propagates_without_loop(
 
 
 @pytest.mark.anyio
+async def test_gateway_llm_client_http_413_immediate_fallback_no_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = FastAPI()
+    called_urls: list[str] = []
+
+    @app.post("/fallback/v1/chat/completions")
+    async def fallback_llm() -> JSONResponse:
+        called_urls.append("fallback")
+        return JSONResponse({"error": "payload too large"}, status_code=413)
+
+    @app.post("/openrouter/v1/chat/completions")
+    async def openrouter_llm() -> JSONResponse:
+        called_urls.append("openrouter")
+        return JSONResponse(
+            {
+                "model": "google/gemini-3.1-flash-lite-preview",
+                "choices": [{"message": {"content": '{"ok": "tier2"}'}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.00005},
+            }
+        )
+
+    transport = httpx.ASGITransport(app=app)
+    orig_init = httpx.AsyncClient.__init__
+    orig_post = httpx.AsyncClient.post
+
+    def wrapped_init(self: httpx.AsyncClient, *args: Any, **kwargs: Any) -> None:
+        kwargs["transport"] = transport
+        orig_init(self, *args, **kwargs)
+
+    async def wrapped_post(self: httpx.AsyncClient, url: str, *args: Any, **kwargs: Any) -> httpx.Response:
+        if "/primary/" in str(url):
+            called_urls.append("primary")
+            raise httpx.ReadTimeout("primary timed out")
+        return await orig_post(self, url, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "__init__", wrapped_init)
+    monkeypatch.setattr(httpx.AsyncClient, "post", wrapped_post)
+    monkeypatch.setenv("HARNESS_FALLBACK_OPENAI_BASE_URL", "http://mock-llm/fallback/v1")
+    monkeypatch.setenv("HARNESS_FALLBACK_API_KEY", "fb-key")
+    monkeypatch.setenv("HARNESS_FALLBACK_MODEL", "fb-model")
+    monkeypatch.setenv("HARNESS_OPENROUTER_BASE_URL", "http://mock-llm/openrouter/v1")
+    monkeypatch.setenv("HARNESS_OPENROUTER_API_KEY", "or-key")
+    monkeypatch.setenv("HARNESS_OPENROUTER_MODEL", "google/gemini-3.1-flash-lite-preview")
+
+    from harness.config import ModelEndpointConfig
+    from harness.guardrails import RunGuardrails
+    from harness.llm import GatewayLLMClient
+
+    gw = GatewayLLMClient(
+        ModelEndpointConfig(
+            openai_base_url="http://mock-llm/primary/v1",
+            anthropic_base_url=None,
+            api_key="p-key",
+            budget_usd=5.0,
+            default_model="p-model",
+        ),
+        RunGuardrails(run_id="run-413-ok", budget_usd=5.0, workdir=tmp_path),
+    )
+    r = await gw.complete(system_prompt="hi", user_prompt="hello")
+    assert called_urls == ["primary", "fallback", "openrouter"]
+    assert r.text == '{"ok": "tier2"}'
+    assert r.cost_usd == pytest.approx(0.00005)
+
+
+@pytest.mark.anyio
+async def test_gateway_llm_client_http_413_without_fallback_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = FastAPI()
+    called_urls: list[str] = []
+
+    @app.post("/primary/v1/chat/completions")
+    async def primary_llm() -> JSONResponse:
+        called_urls.append("primary")
+        return JSONResponse({"error": "payload too large"}, status_code=413)
+
+    transport = httpx.ASGITransport(app=app)
+    orig_init = httpx.AsyncClient.__init__
+
+    def wrapped_init(self: httpx.AsyncClient, *args: Any, **kwargs: Any) -> None:
+        kwargs["transport"] = transport
+        orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "__init__", wrapped_init)
+    monkeypatch.delenv("HARNESS_FALLBACK_OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("HARNESS_FALLBACK_API_KEY", raising=False)
+    monkeypatch.delenv("HARNESS_FALLBACK_MODEL", raising=False)
+    monkeypatch.delenv("HARNESS_OPENROUTER_BASE_URL", raising=False)
+    monkeypatch.delenv("HARNESS_OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("HARNESS_OPENROUTER_MODEL", raising=False)
+
+    from harness.config import ModelEndpointConfig
+    from harness.guardrails import RunGuardrails
+    from harness.llm import GatewayLLMClient
+
+    gw = GatewayLLMClient(
+        ModelEndpointConfig(
+            openai_base_url="http://mock-llm/primary/v1",
+            anthropic_base_url=None,
+            api_key="p-key",
+            budget_usd=5.0,
+            default_model="p-model",
+        ),
+        RunGuardrails(run_id="run-413-fail", budget_usd=5.0, workdir=tmp_path),
+    )
+    with pytest.raises(httpx.HTTPStatusError) as exc_info:
+        await gw.complete(system_prompt="hi", user_prompt="hello")
+    assert exc_info.value.response.status_code == 413
+    assert called_urls == ["primary"]
+
+
+@pytest.mark.anyio
 async def test_discovery_extracts_view_deadline_and_respects_time_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -127,11 +127,11 @@ class WorldMCPClient:
         order_id: str = "",
         run_id: str = "",
         product_id: str = "",
-        max_retries: int = 12,
+        max_retries: int = 16,
         retry_base_delay: float = 0.5,
         max_backoff_seconds: float = 8.0,
-        retry_budget_seconds: float = 100.0,
-        timeout_seconds: float = 30.0,
+        retry_budget_seconds: float = 180.0,
+        timeout_seconds: float = 45.0,
         expires_at: str | None = None,
     ) -> None:
         self.mcp_url = mcp_url
@@ -160,7 +160,7 @@ class WorldMCPClient:
         if client is None or client.is_closed:
             kwargs: dict[str, Any] = {
                 "timeout": httpx.Timeout(
-                    connect=5.0,
+                    connect=12.0,
                     read=self.timeout_seconds,
                     write=10.0,
                     pool=10.0,

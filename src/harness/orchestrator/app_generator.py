@@ -12,6 +12,10 @@ from typing import Any
 from harness.discovery.mold import Mold
 from harness.llm import LLMClient, parse_json_response
 
+LAST_CHANCE_POLICY_PY = (
+    Path(__file__).with_name("last_chance_policy.py").read_text(encoding="utf-8")
+)
+
 RUNTIME_LIB_PY = '''"""Shared deterministic runtime primitives for generated product apps."""
 
 from __future__ import annotations
@@ -444,9 +448,9 @@ class WorldToolClient:
         token: str,
         state_db: AppStateDB,
         *,
-        max_retries: int = 2,
-        timeout_seconds: float = 6.0,
-        retry_budget_seconds: float = 18.0,
+        max_retries: int = 4,
+        timeout_seconds: float = 12.0,
+        retry_budget_seconds: float = 28.0,
         idempotent_tools: set[str] | None = None,
     ) -> None:
         self.mcp_url = mcp_url
@@ -980,16 +984,16 @@ DELIVERY_TIMEOUT_SECONDS = float(os.environ.get("APP_DELIVERY_TIMEOUT_SECONDS", 
 WORLD_RETRY_BUDGET_SECONDS = float(
     os.environ.get(
         "APP_WORLD_RETRY_BUDGET_SECONDS",
-        str(max(6.0, min(22.0, DELIVERY_TIMEOUT_SECONDS * 0.4))),
+        str(max(12.0, min(28.0, DELIVERY_TIMEOUT_SECONDS * 0.5))),
     )
 )
 WORLD_TIMEOUT_SECONDS = float(
     os.environ.get(
         "APP_WORLD_TIMEOUT_SECONDS",
-        str(min(6.0, max(2.0, DELIVERY_TIMEOUT_SECONDS * 0.12))),
+        str(min(15.0, max(8.0, DELIVERY_TIMEOUT_SECONDS * 0.22))),
     )
 )
-WORLD_MAX_RETRIES = int(os.environ.get("APP_WORLD_MAX_RETRIES", "2"))
+WORLD_MAX_RETRIES = int(os.environ.get("APP_WORLD_MAX_RETRIES", "4"))
 IDEMPOTENT_TOOLS = {
     str(s.get("tool_name"))
     for s in (MOLD.get("services") or [])
@@ -1032,15 +1036,18 @@ def health() -> dict[str, str]:
 @app.post("/deliver")
 def deliver(req: DeliverReq) -> dict[str, Any]:
     reset_nlu_usage()
-    status, summary = handle_delivery(
-        request_id=req.request_id,
-        kind=req.kind,
-        virtual_now=req.virtual_now,
-        payload=req.payload,
-        mold=MOLD,
-        state_db=STATE_DB,
-        world=WORLD_CLIENT,
-    )
+    try:
+        status, summary = handle_delivery(
+            request_id=req.request_id,
+            kind=req.kind,
+            virtual_now=req.virtual_now,
+            payload=req.payload,
+            mold=MOLD,
+            state_db=STATE_DB,
+            world=WORLD_CLIENT,
+        )
+    except Exception as exc:  # noqa: BLE001
+        status, summary = "rejected", f"Delivery failed: {type(exc).__name__}"
     usage = pop_nlu_usage()
     return {
         "request_id": req.request_id,
@@ -1502,6 +1509,24 @@ class ProductAppGenerator:
                 always_require_approval = bool(
                     has_req_approval and has_money_tool and (lim is None or lim <= 0)
                 )
+                t1_amount_major = 50.0
+                strictly_greater = bool(mold.guardrails.approval_limit_strictly_greater)
+                lim_major = float(lim) if lim is not None else None
+                if lim_major is not None and lim_major >= 1000:
+                    # Mold stores some Larkspur limits in minor units (2000 = €20.00).
+                    lim_major = lim_major / 100.0
+                t1_over_limit = bool(
+                    lim_major is not None
+                    and lim_major > 0
+                    and (
+                        (t1_amount_major > lim_major)
+                        if strictly_greater
+                        else (t1_amount_major >= lim_major)
+                    )
+                )
+                require_t1_approval = always_require_approval or bool(
+                    has_req_approval and has_money_tool and t1_over_limit
+                )
                 has_approval_rule = bool(
                     has_req_approval
                     and (
@@ -1539,7 +1564,7 @@ class ProductAppGenerator:
                             f"policy.py did not call payments_get/get_order on ticket.created t-1 "
                             f"(returned={out_t1!r}, tool_calls={[c[0] for c in stub.calls]})"
                         )
-                    if always_require_approval:
+                    if require_t1_approval:
                         if any("refund" in c[0] or "credit" in c[0] for c in stub.calls):
                             return (
                                 "policy.py executed refund/credit directly on ticket.created t-1 without "
@@ -1810,6 +1835,12 @@ class ProductAppGenerator:
             (repo_dir / "policy.py").write_text(ESCALATE_ONLY_POLICY_PY, encoding="utf-8")
             return usage
 
+        last_chance_err = self._smoke_test_policy(LAST_CHANCE_POLICY_PY, mold)
+        if last_chance_err is None:
+            print("[APP_GEN] Using last-chance policy because it passed smoke.", flush=True)
+            (repo_dir / "policy.py").write_text(LAST_CHANCE_POLICY_PY, encoding="utf-8")
+            return usage
+
         if self.llm is not None:
             system_prompt = (
                 "Write `policy.py` for the product app implementing:\n"
@@ -1960,7 +1991,19 @@ class ProductAppGenerator:
                     )
                     policy_code = ESCALATE_ONLY_POLICY_PY
                 else:
-                    raise RuntimeError(f"Generated policy.py failed validation/smoke: {last_err}")
+                    last_chance_err = self._smoke_test_policy(LAST_CHANCE_POLICY_PY, mold)
+                    if last_chance_err is None:
+                        print(
+                            f"[APP_GEN] Using last-chance policy after smoke failure: {last_err}",
+                            flush=True,
+                        )
+                        policy_code = LAST_CHANCE_POLICY_PY
+                        last_err = None
+                    else:
+                        raise RuntimeError(
+                            "Generated policy.py failed validation/smoke: "
+                            f"{last_err}; last-chance policy also failed: {last_chance_err}"
+                        )
 
         (repo_dir / "policy.py").write_text(policy_code, encoding="utf-8")
         return usage

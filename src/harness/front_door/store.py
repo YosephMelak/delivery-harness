@@ -291,6 +291,15 @@ class FrontDoorStore:
             ).fetchone()
             return dict(row) if row is not None else None
 
+    def get_order_for_run(self, run_id: str) -> dict[str, Any] | None:
+        """Return the latest stored order for a run."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM orders WHERE run_id = ? ORDER BY updated_at_utc DESC LIMIT 1",
+                (run_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
     def get_run_id_for_product(self, product_id: str) -> str:
         """Resolve latest run_id associated with product_id."""
         with self._lock, self._connect() as conn:
@@ -344,6 +353,7 @@ class FrontDoorStore:
                       SELECT MAX(o2.updated_at_utc)
                       FROM orders o2
                       WHERE o2.product_id = o.product_id
+                        AND o2.state = 'live'
                   )
                 ORDER BY o.updated_at_utc ASC
                 """

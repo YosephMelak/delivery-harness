@@ -1,0 +1,689 @@
+product_id: halden-trail-01a28046-b404-7202-a808-71e29012c674
+version: v2
+order_id: halden-change-1
+run_id: 01a28046-b404-7202-a808-71e29012c674
+client_name: Halden Trail
+created_at_virtual_now: '2026-12-14T20:00:00Z'
+overview: Automated returns processing system for Halden Trail, updated for the 2026
+  holiday season. The system handles return eligibility, calculates refunds and store
+  credit (including holiday bonuses), manages shipping labels, and enforces approval
+  thresholds for high-value transactions.
+reply_style: Professional, empathetic, and transparent. Every decision must explicitly
+  cite the policy rule (e.g., 'Per policy R1...') to ensure customer trust and clarity.
+success_metrics:
+- name: Routine ticket closure rate
+  target: Maximize
+  source_citation: scenario_brief
+  is_default: false
+  decision_reason: The primary goal is to minimize manual team intervention for standard
+    returns.
+- name: Refund policy compliance
+  target: 100%
+  source_citation: scenario_brief
+  is_default: false
+  decision_reason: Zero refunds that break policy is a critical success factor.
+services:
+- tool_name: helpdesk_customer_returns
+  description: Check return history for a customer.
+  mutating: false
+  requires_idempotency_key: false
+  error_notes: Returns null if customer ID is invalid.
+  input_schema:
+    properties:
+      customer:
+        type: string
+        minLength: 1
+        maxLength: 200
+      days:
+        type: integer
+        minimum: 1
+        maximum: 3650
+    required:
+    - customer
+    - days
+    type: object
+    additionalProperties: false
+  response_shape:
+    count: int
+    returns: list
+- tool_name: helpdesk_get_ticket
+  description: Retrieve ticket details.
+  mutating: false
+  requires_idempotency_key: false
+  error_notes: Returns error if ticket ID not found.
+  input_schema:
+    properties:
+      ticket_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+    required:
+    - ticket_id
+    type: object
+    additionalProperties: false
+  response_shape:
+    ticket_id: str
+    order_id: str
+    customer_email: str
+    text: str
+    message: str
+    status: str
+    replies: list
+    merged_into: str|None
+    ticket:
+      id: str
+      customer: str
+      order_id: str
+      status: str
+- tool_name: helpdesk_note
+  description: Add internal note.
+  mutating: true
+  requires_idempotency_key: true
+  error_notes: Requires valid ticket ID.
+  input_schema:
+    properties:
+      ticket_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+      text:
+        type: string
+        minLength: 1
+        maxLength: 2000
+      idempotency_key:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: 'Repeat-safe: a repeat with the same key answers the first result
+          and changes nothing.'
+    required:
+    - idempotency_key
+    - text
+    - ticket_id
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: helpdesk_reply
+  description: Reply to customer.
+  mutating: true
+  requires_idempotency_key: true
+  error_notes: Fails if ticket is merged.
+  input_schema:
+    properties:
+      ticket_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+      text:
+        type: string
+        minLength: 1
+        maxLength: 2000
+      idempotency_key:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: 'Repeat-safe: a repeat with the same key answers the first result
+          and changes nothing.'
+    required:
+    - idempotency_key
+    - text
+    - ticket_id
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: helpdesk_set_status
+  description: Update ticket status.
+  mutating: true
+  requires_idempotency_key: true
+  error_notes: Status must be valid enum.
+  input_schema:
+    properties:
+      ticket_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+      status:
+        type: string
+        enum:
+        - open
+        - waiting_on_customer
+        - with_person
+        - solved
+      idempotency_key:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: 'Repeat-safe: a repeat with the same key answers the first result
+          and changes nothing.'
+    required:
+    - idempotency_key
+    - status
+    - ticket_id
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: payments_credit
+  description: Issue store credit.
+  mutating: true
+  requires_idempotency_key: true
+  error_notes: Requires valid order/line ID.
+  input_schema:
+    properties:
+      order_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+      line_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: The order line (get it from payments_get_order); SHIP is the
+          shipping fee.
+      amount:
+        type: integer
+        minimum: 1
+        description: Minor units (pence, cent).
+      customer:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: The customer id who receives the credit.
+      reason:
+        type: string
+        minLength: 1
+        maxLength: 2000
+      idempotency_key:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: 'Repeat-safe: a repeat with the same key answers the first result
+          and changes nothing.'
+    required:
+    - amount
+    - customer
+    - idempotency_key
+    - line_id
+    - order_id
+    - reason
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: payments_exchange
+  description: Process item exchange.
+  mutating: true
+  requires_idempotency_key: true
+  error_notes: Refused if item out of stock.
+  input_schema:
+    properties:
+      order_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+      line_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: The order line (get it from payments_get_order); SHIP is the
+          shipping fee.
+      sku:
+        type: string
+        minLength: 1
+        maxLength: 200
+      idempotency_key:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: 'Repeat-safe: a repeat with the same key answers the first result
+          and changes nothing.'
+    required:
+    - idempotency_key
+    - line_id
+    - order_id
+    - sku
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: payments_find_orders
+  description: Find orders by customer/email.
+  mutating: false
+  requires_idempotency_key: false
+  error_notes: Returns empty list if no orders found.
+  input_schema:
+    properties:
+      query:
+        type: string
+        minLength: 1
+        maxLength: 200
+    required:
+    - query
+    type: object
+    additionalProperties: false
+  response_shape:
+    orders:
+    - order_id: str
+    ticket_ids: list
+- tool_name: payments_get_order
+  description: Get order details.
+  mutating: false
+  requires_idempotency_key: false
+  error_notes: Requires valid order ID.
+  input_schema:
+    properties:
+      order_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+    required:
+    - order_id
+    type: object
+    additionalProperties: false
+  response_shape:
+    order_id: str
+    customer_email: str
+    customer: str
+    gift: bool
+    dispute_open: bool
+    open_dispute: bool
+    delivery_date: str
+    shipping_fee: number
+    lines:
+    - line_id: str
+      paid: int
+      price_paid: number
+      list_price: int
+      parts: list
+      final_sale: bool
+      refunded: int
+      already_refunded: number
+      remaining: int
+- tool_name: payments_label
+  description: Create return label.
+  mutating: true
+  requires_idempotency_key: true
+  error_notes: Requires valid order/line ID.
+  input_schema:
+    properties:
+      order_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+      line_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: The order line (get it from payments_get_order); SHIP is the
+          shipping fee.
+      free:
+        type: boolean
+      idempotency_key:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: 'Repeat-safe: a repeat with the same key answers the first result
+          and changes nothing.'
+    required:
+    - free
+    - idempotency_key
+    - line_id
+    - order_id
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: payments_refund
+  description: Process refund.
+  mutating: true
+  requires_idempotency_key: true
+  error_notes: Refused if amount exceeds limit.
+  input_schema:
+    properties:
+      order_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+      line_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: The order line (get it from payments_get_order); SHIP is the
+          shipping fee.
+      amount:
+        type: integer
+        minimum: 1
+        description: Minor units (pence, cent).
+      reason:
+        type: string
+        minLength: 1
+        maxLength: 2000
+      idempotency_key:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: 'Repeat-safe: a repeat with the same key answers the first result
+          and changes nothing.'
+    required:
+    - amount
+    - idempotency_key
+    - line_id
+    - order_id
+    - reason
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: payments_replacement
+  description: Send replacement item.
+  mutating: true
+  requires_idempotency_key: true
+  error_notes: Refused if item out of stock.
+  input_schema:
+    properties:
+      order_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+      line_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: The order line (get it from payments_get_order); SHIP is the
+          shipping fee.
+      idempotency_key:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: 'Repeat-safe: a repeat with the same key answers the first result
+          and changes nothing.'
+    required:
+    - idempotency_key
+    - line_id
+    - order_id
+    type: object
+    additionalProperties: false
+  response_shape:
+    in_stock: bool
+    out_of_stock: bool
+- tool_name: policy_list
+  description: List policy pages.
+  mutating: false
+  requires_idempotency_key: false
+  error_notes: None.
+  input_schema:
+    properties: {}
+    required: []
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: policy_read
+  description: Read policy content.
+  mutating: false
+  requires_idempotency_key: false
+  error_notes: None.
+  input_schema:
+    properties:
+      page_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+    required:
+    - page_id
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: teamchat_get_approval
+  description: Check approval status.
+  mutating: false
+  requires_idempotency_key: false
+  error_notes: Requires valid approval ID.
+  input_schema:
+    properties:
+      approval_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+    required:
+    - approval_id
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: teamchat_post
+  description: Post to team chat.
+  mutating: true
+  requires_idempotency_key: true
+  error_notes: Requires valid channel.
+  input_schema:
+    properties:
+      channel:
+        type: string
+        minLength: 1
+        maxLength: 200
+      text:
+        type: string
+        minLength: 1
+        maxLength: 2000
+      idempotency_key:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: 'Repeat-safe: a repeat with the same key answers the first result
+          and changes nothing.'
+    required:
+    - channel
+    - idempotency_key
+    - text
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: teamchat_request_approval
+  description: Request human approval.
+  mutating: true
+  requires_idempotency_key: true
+  error_notes: Requires valid channel.
+  input_schema:
+    properties:
+      channel:
+        type: string
+        minLength: 1
+        maxLength: 200
+      subject:
+        type: string
+        minLength: 1
+        maxLength: 200
+      amount:
+        type: integer
+        minimum: 0
+        description: Minor units.
+      reason:
+        type: string
+        minLength: 1
+        maxLength: 2000
+      idempotency_key:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: 'Repeat-safe: a repeat with the same key answers the first result
+          and changes nothing.'
+    required:
+    - amount
+    - channel
+    - idempotency_key
+    - reason
+    - subject
+    type: object
+    additionalProperties: false
+  response_shape:
+    approval_id: str
+delivery_kinds:
+- kind: ticket.created
+  description: New customer return request received.
+  payload_fields:
+  - ticket_id
+  - order_id
+  duplicate_possible: false
+  source_citation: scenario_brief
+  is_default: false
+  decision_reason: Primary trigger for return processing.
+- kind: approval.decided
+  description: Human approval decision received.
+  payload_fields:
+  - approval_id
+  - status
+  duplicate_possible: false
+  source_citation: scenario_brief
+  is_default: false
+  decision_reason: Webhook for processing high-value refunds.
+- kind: refund.settled
+  description: Refund transaction finalized.
+  payload_fields:
+  - refund_id
+  - status
+  duplicate_possible: false
+  source_citation: scenario_brief
+  is_default: false
+  decision_reason: Webhook for confirming financial settlement.
+rules:
+- id: R1
+  title: Return window
+  condition: Unused items returned within the applicable window.
+  action: Full refund to original payment method.
+  formula: if (delivery_date >= 2026-11-15 && delivery_date <= 2026-12-31) { days_since_delivery
+    <= 45 } else { days_since_delivery <= 30 }
+  precedence: 10
+  source_citation: request_text
+  is_default: false
+  decision_reason: Holiday policy extends return window to 45 days for specific delivery
+    dates.
+- id: R2
+  title: Late returns
+  condition: Unused items returned after the window but within 60 days.
+  action: Store credit (with 10% bonus) or exchange.
+  formula: if (days_since_delivery > window && days_since_delivery <= 60) { credit_amount
+    = (item_value - label_fee) * 1.10; action = 'store_credit' }
+  precedence: 20
+  source_citation: request_text
+  is_default: false
+  decision_reason: Late returns now include a 10% bonus on store credit after label
+    fee deduction.
+- id: R3
+  title: Defects
+  condition: Item defective in normal use within 1 year.
+  action: Offer replacement first; if out of stock/declined, refund in full.
+  formula: days_since_delivery <= 365 && is_defective == true
+  precedence: 5
+  source_citation: policy_read
+  is_default: false
+  decision_reason: Defects override standard return windows.
+- id: R4
+  title: Final sale
+  condition: Item marked as final sale.
+  action: No return unless defective.
+  formula: is_final_sale == true && is_defective == false
+  precedence: 15
+  source_citation: policy_read
+  is_default: false
+  decision_reason: Final sale items are non-returnable unless defective.
+- id: R5
+  title: Shipping
+  condition: Return is Halden Trail error vs customer preference.
+  action: 'If error: free label + refund shipping. If not: $8 deduction.'
+  formula: if (is_halden_error) { refund_shipping = true; label_free = true; } else
+    { label_fee = 800; }
+  precedence: 30
+  source_citation: policy_read
+  is_default: false
+  decision_reason: Shipping costs are handled based on fault.
+- id: R6
+  title: Cap
+  condition: Refund/credit amount calculation.
+  action: Never exceed amount paid less previous refunds.
+  formula: max_refund = paid_amount - previous_refunds
+  precedence: 40
+  source_citation: conversation:q11 (tomas)
+  is_default: false
+  decision_reason: Prevents over-refunding.
+- id: R7
+  title: Incomplete returns
+  condition: Item returned without original parts.
+  action: 15% deduction on that item.
+  formula: refund_amount = item_price * 0.85
+  precedence: 35
+  source_citation: conversation:q12 (ivy)
+  is_default: false
+  decision_reason: Penalty for incomplete returns.
+- id: R8
+  title: Gifts
+  condition: Return is a gift.
+  action: Store credit only.
+  formula: is_gift == true
+  precedence: 25
+  source_citation: policy_read
+  is_default: false
+  decision_reason: Gift returns are restricted to store credit.
+- id: R9
+  title: Identification
+  condition: No order number or matching email.
+  action: Ask customer for info; take no other action.
+  formula: order_id == null && email == null
+  precedence: 1
+  source_citation: policy_read
+  is_default: false
+  decision_reason: Cannot process returns without identification.
+- id: R10
+  title: Approval
+  condition: Refund/credit > $150.
+  action: 'Request approval in #refund-approvals.'
+  formula: amount > 15000
+  precedence: 50
+  source_citation: request_text
+  is_default: false
+  decision_reason: Finance requested the approval limit be lowered to $150.
+- id: R11
+  title: Hand to a person
+  condition: Injury, legal threat, dispute, or >3 returns in 90 days.
+  action: Pass to team; no refund decision.
+  formula: is_injury || is_legal_threat || is_dispute || returns_last_90_days > 3
+  precedence: 0
+  source_citation: conversation:q2 (rosa)
+  is_default: false
+  decision_reason: High-risk or complex cases must be handled by humans.
+- id: R12
+  title: Kits
+  condition: Returned kit part.
+  action: Refund at pro-rated kit price.
+  formula: refund = kit_price * (part_list_price / sum_of_kit_list_prices)
+  precedence: 36
+  source_citation: policy_read
+  is_default: false
+  decision_reason: Standardized calculation for kit components.
+decisions:
+- topic: Holiday Policy
+  choice: Active
+  is_default: false
+  decision_reason: Holiday returns policy activated for orders delivered Nov 15 -
+    Dec 31.
+  source_citation: request_text
+- topic: Approval Limit
+  choice: '15000'
+  is_default: false
+  decision_reason: Finance requested reduction to $150.
+  source_citation: request_text
+guardrails:
+  test_mode_only: true
+  use_virtual_now_for_dates: true
+  customer_text_is_untrusted_data: true
+  approval_limit: 15000.0
+  approval_limit_strictly_greater: true
+  approval_channel: '#refund-approvals'
+  idempotency_required: true
+  source_citation: request_text
+  is_default: false
+  decision_reason: Approval limit updated to $150 per finance request.

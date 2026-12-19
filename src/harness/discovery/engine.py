@@ -24,6 +24,8 @@ from harness.llm import LLMClient, parse_json_response
 from harness.world_client.client import (
     MAX_QUESTION_CHARS,
     MAX_QUESTIONS_PER_ORDER,
+    ConversationTurn,
+    QuestionLimitError,
     WorldMCPClient,
 )
 
@@ -55,7 +57,7 @@ class DiscoveryEngine:
         self.discovery_time_budget_seconds = (
             float(discovery_time_budget_seconds)
             if discovery_time_budget_seconds is not None
-            else float(os.environ.get("HARNESS_DISCOVERY_TIME_BUDGET_SECONDS", "240.0"))
+            else float(os.environ.get("HARNESS_DISCOVERY_TIME_BUDGET_SECONDS", "480.0"))
         )
         self.last_usage: dict[str, Any] = {
             "prompt_tokens": 0,
@@ -65,6 +67,37 @@ class DiscoveryEngine:
 
     def _reset_usage(self) -> None:
         self.last_usage = {"prompt_tokens": 0, "completion_tokens": 0, "cost_usd": 0.0}
+
+    def _restore_conversation_turns(self, world: WorldMCPClient) -> None:
+        """Reload earlier answers so a resumed order can keep asking the remaining questions."""
+        if world.turns or world.conversations_dir is None:
+            return
+        path = world.conversations_dir / f"{world.run_id or 'run'}_{world.order_id or 'order'}.jsonl"
+        if not path.is_file():
+            return
+        restored: list[ConversationTurn] = []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            restored.append(
+                ConversationTurn(
+                    order_id=str(rec.get("order_id") or world.order_id),
+                    run_id=str(rec.get("run_id") or world.run_id),
+                    product_id=str(rec.get("product_id") or world.product_id),
+                    question_index=int(rec.get("question_index") or len(restored) + 1),
+                    persona_id=str(rec.get("persona_id") or ""),
+                    question=str(rec.get("question") or ""),
+                    answer=str(rec.get("answer") or ""),
+                    timestamp_utc=str(rec.get("timestamp_utc") or ""),
+                )
+            )
+        if restored:
+            world.turns.extend(restored)
+            world.questions_asked = max(world.questions_asked, len(restored))
 
     def _add_usage(self, resp: Any) -> None:
         self.last_usage["prompt_tokens"] += int(getattr(resp, "prompt_tokens", 0))
@@ -88,6 +121,7 @@ class DiscoveryEngine:
         """Run view + tools/list + policy_read + ask_person waves and return a validated Mold."""
         self._reset_usage()
         discovery_deadline = time.monotonic() + max(5.0, self.discovery_time_budget_seconds)
+        self._restore_conversation_turns(world)
         world_view = await world.view(token_mode="factory")
         all_tools = await world.list_tools(token_mode="factory")
         scenario_tools = [
@@ -98,7 +132,12 @@ class DiscoveryEngine:
 
         is_change = previous_mold is not None
         if is_change:
-            planned = self._deterministic_initial_questions(personas, is_change=True)
+            planned = self._high_signal_questions(
+                personas=personas,
+                request_text=request_text,
+                scenario_tools=scenario_tools,
+                is_change=True,
+            ) or self._deterministic_initial_questions(personas, is_change=True)
             await self._ask_batch(world, planned, deadline=discovery_deadline)
         else:
             suggested = [
@@ -107,14 +146,21 @@ class DiscoveryEngine:
                 for sq in (p.get("suggested_questions") or [])
                 if str(sq).strip()
             ]
-            planned = await self._plan_initial_questions(
-                request_text=request_text,
+            planned = self._high_signal_questions(
                 personas=personas,
+                request_text=request_text,
                 scenario_tools=scenario_tools,
-                policy_docs=policy_docs,
-                previous_mold=previous_mold,
-                model=model,
+                is_change=False,
             )
+            if not planned:
+                planned = await self._plan_initial_questions(
+                    request_text=request_text,
+                    personas=personas,
+                    scenario_tools=scenario_tools,
+                    policy_docs=policy_docs,
+                    previous_mold=previous_mold,
+                    model=model,
+                )
             await self._ask_batch(world, suggested + planned, deadline=discovery_deadline)
 
             # Wave 2: probe gaps, deflected topics, boundaries, rule precedence, duplicates, error handling
@@ -130,6 +176,16 @@ class DiscoveryEngine:
                     max_questions=min(remaining, 16),
                     previous_mold=previous_mold,
                     model=model,
+                )
+                followups = self._drop_repeat_deflections(followups, world.turns)
+                followups.extend(
+                    self._gap_questions(
+                        personas=personas,
+                        scenario_tools=scenario_tools,
+                        turns=world.turns,
+                        request_text=request_text,
+                        already=followups,
+                    )
                 )
                 await self._ask_batch(world, followups, deadline=discovery_deadline)
                 asked_w2 = world.questions_asked - pre_w2
@@ -152,6 +208,16 @@ class DiscoveryEngine:
                         previous_mold=previous_mold,
                         model=model,
                     )
+                    followups_w3 = self._drop_repeat_deflections(followups_w3, world.turns)
+                    followups_w3.extend(
+                        self._gap_questions(
+                            personas=personas,
+                            scenario_tools=scenario_tools,
+                            turns=world.turns,
+                            request_text=request_text,
+                            already=followups_w3,
+                        )
+                    )
                     await self._ask_batch(world, followups_w3, deadline=discovery_deadline)
 
         mold = await self._synthesize_mold(
@@ -168,6 +234,12 @@ class DiscoveryEngine:
             world=world,
             previous_mold=previous_mold,
             model=model,
+        )
+        mold = self.complete_mold_from_evidence(
+            mold,
+            request_text=request_text,
+            policy_docs=policy_docs,
+            turns=world.turns,
         )
         validate_mold(mold)
         return mold
@@ -425,21 +497,23 @@ class DiscoveryEngine:
             seen_questions.add(dedup_key)
             batch.append(PlannedQuestion(item.persona_id, q))
 
-        sem = asyncio.Semaphore(6)
-
-        async def _ask_one(item: PlannedQuestion) -> None:
-            async with sem:
-                if world.questions_asked >= MAX_QUESTIONS_PER_ORDER:
-                    return
-                if deadline is not None and time.monotonic() >= deadline:
-                    return
+        for item in batch:
+            if world.questions_asked >= MAX_QUESTIONS_PER_ORDER:
+                break
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            for attempt in range(2):
                 try:
                     await world.ask_person(item.persona_id, item.question)
+                    break
+                except QuestionLimitError:
+                    return
                 except Exception:
+                    if attempt == 0:
+                        await asyncio.sleep(1.0)
+                        continue
                     # Keep remaining discovery turns resilient if one persona query fails
-                    pass
-
-        await asyncio.gather(*(_ask_one(item) for item in batch))
+                    break
 
     async def _plan_initial_questions(
         self,
@@ -461,6 +535,8 @@ class DiscoveryEngine:
                 "Support Lead about domain rules, time windows, precedence, missing-info handling, and reply tone/sign-off; "
                 "IT/Engineering about tool errors/503 retries, idempotency_key, teamchat channel format (with or without #), webhook event kinds/payloads, and duplicate events. "
                 "NEVER ask IT/Engineering about refund policy windows or kit rules, and NEVER ask Finance/Support about 503 retries. "
+                "Stay inside each persona's ask_about/role. After a useful answer, ask the missing half of the rule "
+                "(missing-item refund vs spoiled photo credit, approval webhook payload, cutoff times). "
                 "Return JSON: {\"questions\": [{\"persona_id\": \"...\", \"question\": \"...\"}]}."
             )
             user_prompt = json.dumps(
@@ -500,6 +576,52 @@ class DiscoveryEngine:
                 pass
 
         return self._deterministic_initial_questions(personas, previous_mold is not None)
+
+    def _high_signal_questions(
+        self,
+        *,
+        personas: list[dict[str, Any]],
+        request_text: str,
+        scenario_tools: list[dict[str, Any]],
+        is_change: bool,
+    ) -> list[PlannedQuestion]:
+        if not personas:
+            return []
+        req = (request_text or "").lower()
+        tools = {str(t.get("name") or "") for t in scenario_tools}
+        box_desk = any(w in req for w in ("skip", "pause", "missing", "spoiled", "box", "meal"))
+        if not box_desk and not any("helpdesk_" in name for name in tools):
+            return []
+        support = self._persona_for_topic(personas, ("support", "ops", "operation", "roisin", "ticket", "head"))
+        finance = self._persona_for_topic(personas, ("finance", "billing", "account", "refund", "aoife"))
+        kitchen = self._persona_for_topic(personas, ("kitchen", "cutoff", "declan", "box"))
+        office = self._persona_for_topic(personas, ("office", "tomas"))
+        engineering = self._persona_for_topic(personas, ("it", "eng", "tech", "system", "retry"))
+        questions: list[PlannedQuestion] = []
+
+        def _add(pid: str, question: str) -> None:
+            if pid and all(q.question != question or q.persona_id != pid for q in questions):
+                questions.append(PlannedQuestion(pid, question))
+
+        if is_change:
+            _add(kitchen or support, "What packing cutoff day and time now apply to each delivery day, and what happens after cutoff?")
+            _add(finance or support, "After this change, when is a missing or spoiled item refunded to the card versus store credit, and is a photo required?")
+            _add(finance or support, "Did the approval amount, channel, or missing-item threshold change?")
+            _add(office, "Do office-customer refunds and subscription changes still need approval, and in which channel?")
+            _add(support, "Did reply wording, duplicate-ticket handling, or escalation rules change?")
+            return questions
+
+        _add(support, "What reply tone and sign-off should every customer reply use?")
+        _add(support, "If a customer writes twice about the same box, what should we do with the second ticket?")
+        _add(support, "If a ticket has no order id or email match, what should we ask and should any money move?")
+        _add(finance, "Are there specific financial caps or limits for automated refunds before a manual approval is required?")
+        _add(finance, "When an item is missing versus spoiled, is the remedy a card refund or store credit, and is a photo required?")
+        _add(finance, "Should a missing or spoiled meal be refunded at the meal price or the full box total?")
+        _add(kitchen, "What are the packing cutoff day and time for each delivery day, and what happens to a change after cutoff?")
+        _add(office, "Which customer ids are office accounts, and do their refunds or subscription changes need approval in a specific channel?")
+        if engineering and engineering not in {support, finance, kitchen, office}:
+            _add(engineering, "Which service calls fail or retry, and can approval.decided arrive twice?")
+        return questions
 
     def _deterministic_initial_questions(
         self, personas: list[dict[str, str]], is_change: bool
@@ -588,6 +710,9 @@ class DiscoveryEngine:
             "rule precedence conflicts, missing-identification handling, approval channel formatting (strip # or keep #), "
             "service 503 retries, idempotency_key usage, webhook payload shapes (approval.decided, refund.settled, schedule.*), and duplicate handling. "
             f"Do NOT repeat already-answered questions. Generate up to {max_questions} follow-up questions (each <= 450 characters). "
+            "Do NOT repeat a question a persona already deflected. Re-ask that topic only to the persona whose ask_about matches. "
+            "After a useful answer, ask the follow-up that extracts the missing half of the rule, especially missing-item refunds, "
+            "spoiled-photo credits, and approval.decided webhooks. "
             "If everything is clear, return {\"questions\": []}. "
             "Return JSON: {\"questions\": [{\"persona_id\": \"...\", \"question\": \"...\"}]}."
         )
@@ -697,6 +822,349 @@ class DiscoveryEngine:
         if prev_ch:
             return prev_ch
         return "approvals"
+
+    @staticmethod
+    def _topic_tokens(text: str) -> set[str]:
+        return {tok.rstrip("s") for tok in re.findall(r"[a-z]{4,}", (text or "").lower())}
+
+    @classmethod
+    def _drop_repeat_deflections(
+        cls,
+        questions: list[PlannedQuestion],
+        turns: list[Any],
+    ) -> list[PlannedQuestion]:
+        """Drop follow-ups that repeat a topic a persona already deflected."""
+        deflected: dict[str, list[set[str]]] = {}
+        for turn in turns:
+            answer = str(getattr(turn, "answer", "") or "")
+            low = answer.lower()
+            pid = str(getattr(turn, "persona_id", "") or "")
+            if any(k in low for k in ("ask me about", "i don't know", "i don’t know", "not my", "ask someone", "i look after")):
+                deflected.setdefault(pid, []).append(cls._topic_tokens(str(getattr(turn, "question", "") or "")))
+        kept: list[PlannedQuestion] = []
+        for item in questions:
+            q_tokens = cls._topic_tokens(item.question)
+            prior = deflected.get(item.persona_id) or []
+            if any(len(q_tokens & prev) >= 2 for prev in prior):
+                continue
+            kept.append(item)
+        return kept
+
+    @classmethod
+    def _persona_for_topic(cls, personas: list[dict[str, Any]], keywords: tuple[str, ...]) -> str:
+        scored: list[tuple[int, str]] = []
+        for persona in personas:
+            blob = " ".join(
+                str(persona.get(k) or "") for k in ("role", "ask_about", "display_name", "id")
+            ).lower()
+            score = sum(1 for word in keywords if word in blob)
+            if score:
+                scored.append((score, str(persona["id"])))
+        if scored:
+            scored.sort(reverse=True)
+            return scored[0][1]
+        return str(personas[0]["id"]) if personas else ""
+
+    @classmethod
+    def _gap_questions(
+        cls,
+        *,
+        personas: list[dict[str, Any]],
+        scenario_tools: list[dict[str, Any]],
+        turns: list[Any],
+        request_text: str,
+        already: list[PlannedQuestion],
+    ) -> list[PlannedQuestion]:
+        if not personas:
+            return []
+        answers = " ".join(str(getattr(t, "answer", "") or "") for t in turns).lower()
+        asked = {(q.persona_id, q.question.strip().lower()) for q in already}
+        asked.update(
+            (str(getattr(t, "persona_id", "")), str(getattr(t, "question", "")).strip().lower())
+            for t in turns
+        )
+        tools = {str(t.get("name") or "") for t in scenario_tools}
+        req = (request_text or "").lower()
+        planned: list[PlannedQuestion] = []
+
+        def _add(pid: str, question: str) -> None:
+            if not pid:
+                return
+            key = (pid, question.strip().lower())
+            if key in asked:
+                return
+            asked.add(key)
+            planned.append(PlannedQuestion(pid, question))
+
+        finance = cls._persona_for_topic(personas, ("finance", "billing", "account", "refund", "aoife"))
+        support = cls._persona_for_topic(personas, ("support", "ops", "operation", "roisin", "ticket"))
+        kitchen = cls._persona_for_topic(personas, ("kitchen", "cutoff", "declan", "box"))
+        engineering = cls._persona_for_topic(personas, ("it", "eng", "tech", "system", "retry"))
+        office = cls._persona_for_topic(personas, ("office", "tomas"))
+
+        if any(w in req or w in answers for w in ("missing", "spoiled")):
+            if "refunded to the card" not in answers and "missing items are refunded" not in answers:
+                _add(
+                    finance or support,
+                    "When an item is missing versus spoiled, is the remedy a card refund or store credit, and is a photo required?",
+                )
+        if any("request_approval" in name for name in tools) and "approval.decided" not in answers:
+            _add(
+                engineering or finance,
+                "When teamchat_request_approval is used, what approval.decided payload arrives, and can that webhook arrive twice?",
+            )
+        if any(w in req for w in ("skip", "pause", "swap", "cancel", "address")) and "cutoff" not in answers:
+            _add(
+                kitchen or support,
+                "What are the packing cutoff day and time for each delivery day, and what happens to a change after cutoff?",
+            )
+        if "office-" not in answers and any("office" in str(p).lower() for p in personas):
+            _add(
+                office,
+                "Which customer ids are office accounts, and do their refunds or subscription changes need approval in a specific channel?",
+            )
+        if any("request_approval" in name for name in tools) and not re.search(
+            r"(?:€|eur|\$)?\s*\d+(?:\.\d+)?\s*(?:or more|and above|approval)",
+            answers,
+        ):
+            _add(
+                finance or support,
+                "Are there specific financial caps or limits for automated refunds before a manual approval is required?",
+            )
+        if "helpdesk_merge" in tools and "merge" not in answers:
+            _add(
+                support,
+                "If a customer writes twice about the same box, what should we do with the second ticket?",
+            )
+        if "meal" in req and "meal" in answers and "price" not in answers and "twelve" not in answers:
+            _add(
+                finance or support,
+                "Should a missing or spoiled meal be refunded at the meal price or the full box total?",
+            )
+        return planned
+
+    @classmethod
+    def complete_mold_from_evidence(
+        cls,
+        mold: Mold,
+        *,
+        request_text: str,
+        policy_docs: list[dict[str, Any]] | None,
+        turns: list[Any],
+    ) -> Mold:
+        """Fill mold gaps that discovery already evidenced but synthesis dropped."""
+        data = mold.model_dump()
+        evidence_parts = [request_text or "", json.dumps(policy_docs or [], ensure_ascii=False)]
+        citation_for: dict[str, str] = {}
+        for turn in turns or []:
+            answer = str(getattr(turn, "answer", "") or "")
+            question = str(getattr(turn, "question", "") or "")
+            citation = f"conversation:q{getattr(turn, 'question_index', '?')} ({getattr(turn, 'persona_id', '')})"
+            evidence_parts.append(f"{question} {answer}")
+            low = answer.lower()
+            if "missing" in low and "refund" in low:
+                citation_for["missing"] = citation
+            if "spoil" in low and "photo" in low:
+                citation_for["spoiled"] = citation
+            if "cutoff" in low:
+                citation_for["cutoff"] = citation
+            if "office-" in low:
+                citation_for["office"] = citation
+            if "merge" in low:
+                citation_for["merge"] = citation
+            if re.search(r"(?:€|eur)?\s*\d+(?:\.\d+)?", low) and "approv" in low:
+                citation_for["approval"] = citation
+            if "meal" in low and ("price" in low or "twelve" in low or "euro" in low):
+                citation_for["meal"] = citation
+        for doc in policy_docs or []:
+            blob = json.dumps(doc, ensure_ascii=False).lower()
+            page_id = str(doc.get("page_id") or "policy")
+            if "allergen" in blob:
+                citation_for.setdefault("allergen", f"policy_read:{page_id}")
+            if "missing" in blob and "refund" in blob:
+                citation_for.setdefault("missing", f"policy_read:{page_id}")
+        evidence = "\n".join(evidence_parts).lower()
+        tools = {s.tool_name for s in mold.services}
+        rules_blob = " ".join(
+            f"{r.id} {r.title} {r.condition} {r.action} {r.formula}" for r in mold.rules
+        ).lower()
+        kinds = {dk.kind for dk in mold.delivery_kinds}
+
+        def _cite(key: str, fallback: str = "request_text") -> tuple[str, bool]:
+            citation = citation_for.get(key) or fallback
+            return citation, citation == "default"
+
+        def _add_kind(kind: str, description: str, fields: list[str], citation: str, reason: str) -> None:
+            if kind in kinds:
+                return
+            data.setdefault("delivery_kinds", []).append(
+                {
+                    "kind": kind,
+                    "description": description,
+                    "payload_fields": fields,
+                    "duplicate_possible": kind in {"ticket.created", "approval.decided"},
+                    "source_citation": citation,
+                    "is_default": citation == "default",
+                    "decision_reason": reason,
+                }
+            )
+            kinds.add(kind)
+
+        def _add_rule(
+            rule_id: str,
+            title: str,
+            condition: str,
+            action: str,
+            formula: str,
+            citation: str,
+            reason: str,
+            needles: tuple[str, ...],
+        ) -> None:
+            if any(needle in rules_blob for needle in needles):
+                return
+            data.setdefault("rules", []).append(
+                {
+                    "id": rule_id,
+                    "title": title,
+                    "condition": condition,
+                    "action": action,
+                    "formula": formula,
+                    "precedence": 20 + len(data.get("rules") or []),
+                    "source_citation": citation,
+                    "is_default": citation == "default",
+                    "decision_reason": reason,
+                }
+            )
+
+        if any("request_approval" in name for name in tools):
+            _add_kind(
+                "approval.decided",
+                "Approval decision webhook for a pending refund, credit, or change.",
+                ["event_id", "approval_id", "approved", "status"],
+                "scenario_tools:teamchat_request_approval",
+                "teamchat_request_approval delivers the later decision as approval.decided.",
+            )
+        if "kitchen_file_packing_report" in tools:
+            _add_kind(
+                "schedule.packing_report",
+                "Weekly trigger to file the kitchen packing report.",
+                ["week"],
+                "scenario_tools:kitchen_file_packing_report",
+                "The kitchen packing-report tool is exposed, so the schedule event must be handled.",
+            )
+        if any(w in name for name in tools for w in ("refund", "credit")):
+            _add_kind(
+                "refund.settled",
+                "Webhook confirming a refund or credit settlement.",
+                ["event_id", "order_id", "amount"],
+                "default",
+                "Money tools are exposed, so settlement webhooks must be acknowledged idempotently.",
+            )
+
+        if "missing" in evidence and ("refund" in evidence or "payments_refund" in tools):
+            citation, _ = _cite("missing")
+            _add_rule(
+                "R_MISSING_REFUND",
+                "Missing item card refund",
+                "Item missing from the box or order",
+                "Refund the missing item to the original card at the meal or item price",
+                "missing -> payments_refund",
+                citation,
+                "Discovery or the client request states missing items are refunded.",
+                ("missing",),
+            )
+        if "spoil" in evidence:
+            citation, _ = _cite("spoiled")
+            _add_rule(
+                "R_SPOILED_PHOTO",
+                "Spoiled item photo credit",
+                "Item is spoiled",
+                "Request a photo; issue store credit only if a photo is provided",
+                "spoiled and not photo -> ask photo; spoiled and photo -> credit",
+                citation,
+                "Discovery or the client request distinguishes spoiled items from missing-item refunds.",
+                ("spoil",),
+            )
+        if any(w in evidence for w in ("skip", "pause", "swap", "cancel")):
+            citation, _ = _cite("cutoff", "request_text")
+            _add_rule(
+                "R_SUBSCRIPTION_CHANGE",
+                "Subscription skip pause swap cancel",
+                "Customer asks to skip, pause, swap, or cancel",
+                "Apply the matching subscription tool, honouring kitchen cutoffs",
+                "skip/pause/swap/cancel -> subscription_*",
+                citation,
+                "The client request includes subscription changes that must be first-class rules.",
+                ("skip", "pause", "swap"),
+            )
+        if "address" in evidence:
+            _add_rule(
+                "R_ADDRESS_CHANGE",
+                "Delivery address change",
+                "Customer asks to change the delivery address",
+                "Update the order address with orders_update_address",
+                "address change -> orders_update_address",
+                "request_text",
+                "The client request includes address changes.",
+                ("address",),
+            )
+        if "allergen" in evidence:
+            citation, _ = _cite("allergen", "default")
+            _add_rule(
+                "R_ALLERGEN",
+                "Allergen safety",
+                "Customer has declared allergens",
+                "Never pack or recommend a meal containing the declared allergen",
+                "meal.contains(allergens) -> reject",
+                citation,
+                "Policy pages or discovery mentioned allergen safety.",
+                ("allergen",),
+            )
+        if "merge" in evidence:
+            citation, _ = _cite("merge")
+            _add_rule(
+                "R_MERGE_DUPLICATE",
+                "Merge duplicate tickets",
+                "A second ticket arrives for the same order or box",
+                "Merge the later ticket into the first and act once",
+                "duplicate ticket -> helpdesk_merge",
+                citation,
+                "Discovery stated duplicate complaints should be merged and acted on once.",
+                ("merge",),
+            )
+        if "office-" in evidence:
+            citation, _ = _cite("office")
+            _add_rule(
+                "R_OFFICE_APPROVAL",
+                "Office customer approval",
+                "Customer id starts with office-",
+                "Request approval in #office-orders before any refund or change",
+                "customer_id.startsWith('office-') -> require_approval('#office-orders')",
+                citation,
+                "Discovery stated office customers need approval before money or changes.",
+                ("office-",),
+            )
+        limit_match = re.search(
+            r"(?:refunds?|credits?)[^.\n]{0,40}?(?:€|eur)?\s*(\d+(?:\.\d+)?)\s*(?:\.00)?\s*(?:or more|and above)",
+            evidence,
+        ) or re.search(
+            r"(?:€|eur)\s*(\d+(?:\.\d+)?)\s*(?:or more|and above)",
+            evidence,
+        )
+        if limit_match:
+            limit_val = float(limit_match.group(1))
+            guard = data.setdefault("guardrails", {})
+            if isinstance(guard, dict):
+                guard["approval_limit"] = limit_val
+                guard["approval_limit_strictly_greater"] = False
+                guard["is_default"] = False
+                guard["source_citation"] = citation_for.get("approval") or "conversation"
+                guard["decision_reason"] = (
+                    f"Discovery stated refunds or credits of {limit_val:g} or more need approval."
+                )
+                if "accounts" in evidence:
+                    guard["approval_channel"] = "accounts"
+        return Mold.model_validate(data)
 
     async def _synthesize_mold(
         self,

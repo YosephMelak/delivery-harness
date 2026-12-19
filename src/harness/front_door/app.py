@@ -25,6 +25,7 @@ from harness.front_door.models import (
     DeliverOutput,
     OrderStatusInput,
     SubmitOrderInput,
+    WorldTarget,
 )
 from harness.front_door.store import FrontDoorStore
 from harness.guardrails import GuardrailError, RunGuardrails
@@ -196,6 +197,45 @@ def create_app(
         relay_task: asyncio.Task[None] | None = None
         if delivery_router is None:
             await deployer.recover_live_slots(store)
+        resume_path = cfg.workdir / "resume_run_id.txt"
+        if resume_path.is_file():
+            resume_run_id = resume_path.read_text(encoding="utf-8").strip()
+            resume_path.unlink(missing_ok=True)
+            rec = store.get_order_for_run(resume_run_id) if resume_run_id else None
+            if rec and rec.get("state") in {"failed", "queued"}:
+                world = WorldTarget.model_validate(json.loads(rec["world_json"]))
+                gateway = (
+                    json.loads(rec["model_gateway_json"])
+                    if rec.get("model_gateway_json")
+                    else None
+                )
+                order = SubmitOrderInput(
+                    order_id=str(rec["order_id"]),
+                    run_id=str(rec["run_id"]),
+                    kind=rec["kind"],
+                    product_id=str(rec["product_id"]),
+                    client_name=str(rec.get("client_name") or ""),
+                    request_text=str(rec["request_text"]),
+                    world=world,
+                    virtual_now=str(rec["virtual_now"]),
+                    model_gateway=gateway,
+                )
+                store.update_order_status(
+                    order.order_id,
+                    state="queued",
+                    stage="queued",
+                    note="Resuming factory order after transient startup failure",
+                    run_id=order.run_id,
+                )
+                task = asyncio.create_task(
+                    service._run_order_safe(order, str(rec["product_id"]))
+                )
+                service._background_tasks.add(task)
+                task.add_done_callback(service._background_tasks.discard)
+                print(
+                    f"[FRONT_DOOR] Resumed order {order.order_id} for run {order.run_id}",
+                    flush=True,
+                )
         if cfg.relay_key:
             relay_worker = SimHoursRelayWorker(
                 service=service,

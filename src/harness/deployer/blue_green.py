@@ -121,13 +121,13 @@ class BlueGreenDeployer:
         env.setdefault("APP_DELIVERY_TIMEOUT_SECONDS", f"{effective_delivery_timeout:.2f}")
         env.setdefault(
             "APP_WORLD_RETRY_BUDGET_SECONDS",
-            f"{max(6.0, min(22.0, effective_delivery_timeout * 0.4)):.2f}",
+            f"{max(12.0, min(28.0, effective_delivery_timeout * 0.5)):.2f}",
         )
         env.setdefault(
             "APP_WORLD_TIMEOUT_SECONDS",
-            f"{min(6.0, max(2.0, effective_delivery_timeout * 0.12)):.2f}",
+            f"{min(15.0, max(8.0, effective_delivery_timeout * 0.22)):.2f}",
         )
-        env.setdefault("APP_WORLD_MAX_RETRIES", "2")
+        env.setdefault("APP_WORLD_MAX_RETRIES", "4")
         if os.environ.get("SIMHOURS_MODEL_OPENAI_BASE_URL") or os.environ.get("HARNESS_MODEL_OPENAI_BASE_URL"):
             env.setdefault(
                 "APP_MODEL_OPENAI_BASE_URL",

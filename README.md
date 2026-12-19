@@ -2,6 +2,8 @@
 
 A Factory contract v1 delivery harness that turns a client's request into a discovered mold, verified application, and live-served deployment with blue-green change-overs.
 
+Public submission repository: `https://github.com/YosephMelak/delivery-harness`. Public holdout-checks copy: `https://github.com/YosephMelak/checks-repo`.
+
 ## How to Start
 
 1. Copy `.env.example` to `.env` and fill in `SIMHOURS_REGISTRATION_SECRET` (plus optional model/GitHub bot credentials). Never commit `.env` or personal credentials.
@@ -22,8 +24,9 @@ A Factory contract v1 delivery harness that turns a client's request into a disc
   - `telemetry/`, `guardrails.py`, `git_identity.py`, `llm.py`, `config.py`: Run ledger/delivery watcher, test-mode/budget/kill-switch guardrails, GitHub App/git identity manager, gateway client, and environment config.
 - `tests/`: Phase 1–7 unit and integration test suites (`pytest`).
 - `ledger/`, `conversations/`, `deliveries/`: Per-product stage run logs, Q&A transcripts, and live delivery telemetry logs.
+- `molds/`: Copies of each product `MOLD.yaml` and `MOLD.md` held in this harness repository for grading. Live molds are also written under gitignored `workdir/products/<product_id>/`.
 - `RELEASES.md`, `RESULTS.md`, `CLAIMS.md`, `DESIGN.md`: Release commit manifest, reconciled metrics, backed claims/known gaps, and architecture summary.
-- `../checks-repo/`: Separate holdout checks repository (`trp2-harness-factory/checks-repo`) outside builder reach, storing `suites/`, `gates/`, `invariants/`, and `mutations/`.
+- Separate holdout checks repository outside builder reach, storing `suites/`, `gates/`, `invariants/`, and `mutations/`. Public grading copy: `https://github.com/YosephMelak/checks-repo`. Live sibling path: `../checks-repo/`.
 - `workdir/` *(gitignored runtime directory)*: `front_door.db`, per-product git repos (`workdir/products/<product_id>`), app state SQLite DBs, and guardrail spend files.
 
 ## Registered Coding Harnesses and Models

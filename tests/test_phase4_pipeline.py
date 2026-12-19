@@ -1100,6 +1100,68 @@ def test_world_tool_client_fails_fast_on_non_retryable_domain_errors(tmp_path: P
     assert wt2.call("teamchat_post", {"channel": "#approvals", "text": "hi"}) == {"ok": True}
     assert transient_calls == 2
 
+    # 3. Runtime WorldToolClient classifies internal/'try again' and HTTP 500 as transient, run_ended as permanent
+    internal_calls = 0
+    internal_msg = json.dumps(
+        {
+            "data": None,
+            "error": {"code": "internal", "message": "the call failed; try again or ask an operator"},
+            "grade": None,
+            "ok": False,
+        }
+    )
+
+    class _InternalAnd500Client:
+        is_closed = False
+
+        def close(self) -> None:
+            return None
+
+        def post(self, url: str, headers: dict, json: dict, timeout: float | None = None) -> _FakeResp:
+            nonlocal internal_calls
+            internal_calls += 1
+            if internal_calls == 1:
+                return _FakeResp(
+                    200,
+                    {"jsonrpc": "2.0", "id": json.get("id"), "result": {"isError": True, "content": [{"type": "text", "text": internal_msg}]}},
+                )
+            if internal_calls == 2:
+                return _FakeResp(500, {"error": "internal server error"})
+            return _FakeResp(200, {"jsonrpc": "2.0", "id": json.get("id"), "result": {"structuredContent": {"ok": True}}})
+
+    wt3 = rl_mod.WorldToolClient("http://127.0.0.1:9/mcp", "tok", db, max_retries=4, timeout_seconds=1.0, retry_budget_seconds=5.0)
+    wt3._initialized = True
+    wt3._local.client = _InternalAnd500Client()
+    assert wt3.call("helpdesk_get_ticket", {"ticket_id": "t-1"}) == {"ok": True}
+    assert internal_calls == 3
+
+    ended_calls = 0
+
+    class _RunEndedClient:
+        is_closed = False
+
+        def close(self) -> None:
+            return None
+
+        def post(self, url: str, headers: dict, json: dict, timeout: float | None = None) -> _FakeResp:
+            nonlocal ended_calls
+            ended_calls += 1
+            return _FakeResp(
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": json.get("id"),
+                    "result": {"isError": True, "content": [{"type": "text", "text": '{"ok":false,"error":{"code":"run_ended","message":"Run ended"}}'}]},
+                },
+            )
+
+    wt4 = rl_mod.WorldToolClient("http://127.0.0.1:9/mcp", "tok", db, max_retries=3, timeout_seconds=1.0, retry_budget_seconds=5.0)
+    wt4._initialized = True
+    wt4._local.client = _RunEndedClient()
+    with pytest.raises(RuntimeError, match="run_ended"):
+        wt4.call("payments_get", {"order_id": "ord-1"})
+    assert ended_calls == 1
+
 
 def test_change_order_smoke_requires_teamchat_post_when_refund_rule_mandates_it() -> None:
     from harness.discovery.mold import DeliveryKindSpec, Mold, MoldGuardrails, MoldRule, ServiceSpec

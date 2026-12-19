@@ -596,15 +596,43 @@ class WorldToolClient:
 
         def _is_transient_err(txt: str) -> bool:
             low = txt.lower()
+            if any(
+                perm in low
+                for perm in (
+                    "channel_unknown",
+                    "run_ended",
+                    "validation_error",
+                    "invalid_argument",
+                    "not_found",
+                    "forbidden",
+                    "unauthorized",
+                    "exceeds_remaining",
+                    "out_of_stock",
+                )
+            ):
+                return False
             return any(
                 k in low
                 for k in (
+                    "500",
+                    "502",
                     "503",
+                    "504",
+                    "429",
+                    "internal",
+                    "try again",
+                    "try_again",
                     "unavailable",
                     "service_unavailable",
+                    "temporarily_unavailable",
+                    "overloaded",
                     "rate_limit",
+                    "rate_limited",
+                    "rate limit",
                     "temporarily",
                     "timeout",
+                    "timed_out",
+                    "timed out",
                 )
             )
 
@@ -625,7 +653,7 @@ class WorldToolClient:
                 except TypeError:
                     # Compatibility for test fake clients whose post() takes (url, headers, json)
                     resp = client.post(self.mcp_url, headers=headers, json=payload)
-                if resp.status_code in (429, 502, 503, 504):
+                if resp.status_code == 429 or 500 <= resp.status_code < 600:
                     if attempt < self.max_retries and _sleep_within_budget(attempt):
                         continue
                     raise _NonRetryableWorldError(
@@ -666,7 +694,7 @@ class WorldToolClient:
                     else:
                         out = result
                 # Unwrap Sim Hours {"ok": true, "data": {"status": "ok", "response": ...}}
-                if isinstance(out, dict) and "ok" in out and "data" in out:
+                if isinstance(out, dict) and "ok" in out and ("data" in out or out.get("ok") is False):
                     if not out.get("ok"):
                         err = out.get("error") or out
                         if _is_transient_err(str(err)) and attempt < self.max_retries:

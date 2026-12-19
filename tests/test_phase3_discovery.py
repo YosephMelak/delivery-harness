@@ -1193,3 +1193,137 @@ def test_discovery_grounds_approval_channel_and_strips_hash() -> None:
         previous_mold=prev,
     )
     assert ch3 == "approvals"
+
+
+@pytest.mark.anyio
+async def test_world_client_retries_transient_mcp_errors_and_http_500_without_retrying_domain_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from harness.world_client.client import WorldClientError, WorldToolError
+
+    counts = {"view": 0, "view500": 0, "ask_internal": 0, "perm": 0, "ask_timeout": 0}
+    internal_text = json.dumps(
+        {
+            "data": None,
+            "error": {"code": "internal", "message": "the call failed; try again or ask an operator"},
+            "grade": None,
+            "ok": False,
+        }
+    )
+
+    app = FastAPI()
+
+    @app.post("/mcp")
+    async def mock_mcp(request: Request) -> JSONResponse:
+        body = await request.json()
+        req_id = body.get("id")
+        method = body.get("method")
+        params = body.get("params") or {}
+        if method == "initialize":
+            return JSONResponse({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2025-03-26", "capabilities": {}}})
+        if method == "tools/call":
+            name = params.get("name")
+            args = params.get("arguments") or {}
+            if name == "view":
+                counts["view"] += 1
+                if counts["view"] == 1:
+                    return JSONResponse(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {"isError": True, "content": [{"type": "text", "text": internal_text}]},
+                        }
+                    )
+                if counts["view"] == 2:
+                    counts["view500"] += 1
+                    return JSONResponse({"error": "gateway hiccup"}, status_code=500)
+                return JSONResponse(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"structuredContent": {"virtual_now": "2026-12-19T10:40:00Z", "personas": []}},
+                    }
+                )
+            if name == "ask_person":
+                q = args.get("question", "")
+                if q == "transient":
+                    counts["ask_internal"] += 1
+                    if counts["ask_internal"] == 1:
+                        return JSONResponse(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {"isError": True, "content": [{"type": "text", "text": internal_text}]},
+                            }
+                        )
+                    return JSONResponse({"jsonrpc": "2.0", "id": req_id, "result": {"structuredContent": {"answer": "OK now"}}})
+                if q == "timeout":
+                    counts["ask_timeout"] += 1
+                    raise httpx.ReadTimeout("simulated timeout")
+            if name == "bad_channel":
+                counts["perm"] += 1
+                return JSONResponse(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "structuredContent": {"ok": False, "error": {"code": "channel_unknown", "message": "Unknown channel"}}
+                        },
+                    }
+                )
+            if name == "ended_run":
+                counts["perm"] += 1
+                return JSONResponse(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "isError": True,
+                            "content": [{"type": "text", "text": json.dumps({"ok": False, "error": {"code": "run_ended", "message": "Run already ended"}})}],
+                        },
+                    }
+                )
+        return JSONResponse({"jsonrpc": "2.0", "id": req_id, "result": {}})
+
+    _patch_httpx_for_asgi(monkeypatch, app)
+
+    client = WorldMCPClient(
+        mcp_url="http://mock-world-err/mcp",
+        factory_token="ft",
+        app_token="at",
+        conversations_dir=tmp_path / "conv",
+        order_id="o1",
+        run_id="r1",
+        product_id="p1",
+        retry_base_delay=0.001,
+        max_retries=4,
+    )
+
+    # 1. view() recovers across isError internal + HTTP 500
+    view_res = await client.view()
+    assert view_res["virtual_now"] == "2026-12-19T10:40:00Z"
+    assert counts["view"] == 3
+    assert counts["view500"] == 1
+
+    # 2. ask_person() retries clean server internal error and does not double-count
+    ans = await client.ask_person("sam", "transient")
+    assert ans == "OK now"
+    assert counts["ask_internal"] == 2
+    assert client.questions_asked == 1
+
+    # 3. ask_person() still avoids transport-timeout retries
+    with pytest.raises(WorldClientError):
+        await client.ask_person("sam", "timeout")
+    assert counts["ask_timeout"] == 1
+
+    # 4. Permanent domain errors channel_unknown and run_ended fail fast (0 retries)
+    with pytest.raises(WorldToolError) as err_ch:
+        await client.call_tool("bad_channel", {})
+    assert err_ch.value.code == "channel_unknown"
+    assert err_ch.value.transient is False
+
+    with pytest.raises(WorldToolError) as err_end:
+        await client.call_tool("ended_run", {})
+    assert err_end.value.code == "run_ended"
+    assert err_end.value.transient is False
+    assert counts["perm"] == 2

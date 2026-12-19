@@ -219,7 +219,7 @@ def create_practice_stub_app(mold: Mold) -> tuple[FastAPI, dict[str, Any]]:
                 )
                 if not isinstance(shaped, dict):
                     shaped = {"result": shaped}
-                res = {"ok": True, "status": "ok", "tool": name, **shaped}
+                res = {**shaped, "ok": True, "status": "ok", "tool": name}
 
             if ikey:
                 state["idempotency_results"][ikey] = res

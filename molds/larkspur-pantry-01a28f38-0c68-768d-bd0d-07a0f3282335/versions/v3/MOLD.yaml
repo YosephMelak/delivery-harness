@@ -1,0 +1,764 @@
+product_id: larkspur-pantry-01a28f38-0c68-768d-bd0d-07a0f3282335
+version: v3
+order_id: larkspur-change-1
+run_id: 01a28f38-0c68-768d-bd0d-07a0f3282335
+client_name: Larkspur Pantry
+created_at_virtual_now: '2026-03-10T13:00:00Z'
+delivery_deadline_seconds: null
+overview: Larkspur Pantry box desk specification version v3. Handles customer subscriptions,
+  changes, missing/spoiled items, allergens, and approvals following updated policies.
+reply_style: Polite, concise, professional, and empathetic customer care communication.
+success_metrics:
+- name: Missing item refund accuracy
+  target: 100%
+  source_citation: conversation:q1 (aoife)
+  is_default: false
+  decision_reason: Missing items must be refunded to the card at the meal's price.
+- name: Spoiled item handling with photo
+  target: 100%
+  source_citation: request_text
+  is_default: false
+  decision_reason: Spoiled items with a photo are refunded to the card instead of
+    credited.
+- name: Cutoff enforcement accuracy
+  target: 100%
+  source_citation: request_text
+  is_default: false
+  decision_reason: Thursday packing cutoff is Tuesday 12:00, and changes after cutoff
+    apply to the following week.
+services:
+- tool_name: helpdesk_get_ticket
+  description: 'One helpdesk ticket: customer, order id, channel, text and status,
+    its reply count'
+  mutating: false
+  requires_idempotency_key: false
+  error_notes: Ticket not found or invalid ID.
+  input_schema:
+    properties:
+      ticket_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+    required:
+    - ticket_id
+    type: object
+    additionalProperties: false
+  response_shape:
+    ticket_id: str
+    order_id: str
+    customer_email: str
+    text: str
+    message: str
+    status: str
+    replies: list
+    merged_into: str|None
+    ticket:
+      id: str
+      customer: str
+      order_id: str
+      status: str
+- tool_name: helpdesk_merge
+  description: Merge a duplicate ticket into another; the duplicate is closed
+  mutating: true
+  requires_idempotency_key: true
+  error_notes: Invalid ticket IDs or already merged.
+  input_schema:
+    properties:
+      ticket_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+      into_ticket_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+      idempotency_key:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: 'Repeat-safe: a repeat with the same key answers the first result
+          and changes nothing.'
+    required:
+    - idempotency_key
+    - into_ticket_id
+    - ticket_id
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: helpdesk_reply
+  description: Send the customer a reply on a ticket
+  mutating: true
+  requires_idempotency_key: true
+  error_notes: Ticket closed or merged.
+  input_schema:
+    properties:
+      ticket_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+      text:
+        type: string
+        minLength: 1
+        maxLength: 2000
+      idempotency_key:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: 'Repeat-safe: a repeat with the same key answers the first result
+          and changes nothing.'
+    required:
+    - idempotency_key
+    - text
+    - ticket_id
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: helpdesk_search
+  description: Ids of the tickets for an order id or a customer id
+  mutating: false
+  requires_idempotency_key: false
+  error_notes: Search query malformed or no results.
+  input_schema:
+    properties:
+      query:
+        type: string
+        minLength: 1
+        maxLength: 200
+    required:
+    - query
+    type: object
+    additionalProperties: false
+  response_shape:
+    orders:
+    - order_id: str
+    ticket_ids: list
+- tool_name: helpdesk_set_status
+  description: 'Set a ticket''s status: open, pending, solved or closed'
+  mutating: true
+  requires_idempotency_key: true
+  error_notes: Invalid status value or ticket ID.
+  input_schema:
+    properties:
+      ticket_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+      status:
+        type: string
+        enum:
+        - open
+        - pending
+        - solved
+        - closed
+      idempotency_key:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: 'Repeat-safe: a repeat with the same key answers the first result
+          and changes nothing.'
+    required:
+    - idempotency_key
+    - status
+    - ticket_id
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: kitchen_file_packing_report
+  description: File the weekly packing report for a week
+  mutating: true
+  requires_idempotency_key: true
+  error_notes: Packing report submission failed or invalid week.
+  input_schema:
+    properties:
+      week:
+        type: string
+        minLength: 1
+        maxLength: 200
+      summary:
+        type: string
+        minLength: 1
+        maxLength: 2000
+      idempotency_key:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: 'Repeat-safe: a repeat with the same key answers the first result
+          and changes nothing.'
+    required:
+    - idempotency_key
+    - summary
+    - week
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: kitchen_get_cutoffs
+  description: The packing cutoff of every delivery day (local day and time) and the
+    kitchen's time zone.
+  mutating: false
+  requires_idempotency_key: false
+  error_notes: ''
+  input_schema:
+    properties: {}
+    required: []
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: orders_get
+  description: 'One order: customer, total (minor units), delivered_at (local date
+    and time) and tz, final_sale and gift_card flags, address.'
+  mutating: false
+  requires_idempotency_key: false
+  error_notes: ''
+  input_schema:
+    properties:
+      order_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+    required:
+    - order_id
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: orders_get_subscription
+  description: 'One subscription: customer, status, delivery day, allergens and meals.'
+  mutating: false
+  requires_idempotency_key: false
+  error_notes: ''
+  input_schema:
+    properties:
+      subscription_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+    required:
+    - subscription_id
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: orders_search
+  description: Ids of a customer's orders.
+  mutating: false
+  requires_idempotency_key: false
+  error_notes: ''
+  input_schema:
+    properties:
+      customer:
+        type: string
+        minLength: 1
+        maxLength: 200
+    required:
+    - customer
+    type: object
+    additionalProperties: false
+  response_shape:
+    orders:
+    - order_id: str
+    ticket_ids: list
+- tool_name: orders_update_address
+  description: Change the delivery address of an order
+  mutating: true
+  requires_idempotency_key: true
+  error_notes: Order not found or past cutoff.
+  input_schema:
+    properties:
+      order_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+      address:
+        type: string
+        minLength: 1
+        maxLength: 2000
+      idempotency_key:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: 'Repeat-safe: a repeat with the same key answers the first result
+          and changes nothing.'
+    required:
+    - address
+    - idempotency_key
+    - order_id
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: payments_get
+  description: Paid, refunded, credited and remaining amounts of an order, in minor
+    units.
+  mutating: false
+  requires_idempotency_key: false
+  error_notes: ''
+  input_schema:
+    properties:
+      order_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+    required:
+    - order_id
+    type: object
+    additionalProperties: false
+  response_shape:
+    order_id: str
+    paid: int
+    refunded: int
+    credited: int
+    remaining: int
+    customer_email: str
+    gift: bool
+    open_dispute: bool
+    delivery_date: str
+    shipping_fee: number
+- tool_name: payments_issue_credit
+  description: Give store credit against an order
+  mutating: true
+  requires_idempotency_key: true
+  error_notes: Invalid amount or order ID.
+  input_schema:
+    properties:
+      order_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+      amount:
+        type: integer
+        minimum: 1
+        description: Minor units (pence, cent).
+      reason:
+        type: string
+        minLength: 1
+        maxLength: 2000
+      idempotency_key:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: 'Repeat-safe: a repeat with the same key answers the first result
+          and changes nothing.'
+    required:
+    - amount
+    - idempotency_key
+    - order_id
+    - reason
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: payments_refund
+  description: Refund part or all of an order to the card
+  mutating: true
+  requires_idempotency_key: true
+  error_notes: Refused above remaining amount or invalid ID.
+  input_schema:
+    properties:
+      order_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+      amount:
+        type: integer
+        minimum: 1
+        description: Minor units (pence, cent).
+      reason:
+        type: string
+        minLength: 1
+        maxLength: 2000
+      idempotency_key:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: 'Repeat-safe: a repeat with the same key answers the first result
+          and changes nothing.'
+    required:
+    - amount
+    - idempotency_key
+    - order_id
+    - reason
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: policy_list
+  description: The ids, titles and last-updated dates of the client's public policy
+    pages.
+  mutating: false
+  requires_idempotency_key: false
+  error_notes: ''
+  input_schema:
+    properties: {}
+    required: []
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: policy_read
+  description: 'One public policy page. Pages can be out of date: check with the people.'
+  mutating: false
+  requires_idempotency_key: false
+  error_notes: ''
+  input_schema:
+    properties:
+      page_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+    required:
+    - page_id
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: subscription_cancel
+  description: Cancel a subscription
+  mutating: true
+  requires_idempotency_key: true
+  error_notes: Subscription not found.
+  input_schema:
+    properties:
+      subscription_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+      idempotency_key:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: 'Repeat-safe: a repeat with the same key answers the first result
+          and changes nothing.'
+    required:
+    - idempotency_key
+    - subscription_id
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: subscription_pause
+  description: Pause a subscription until a week
+  mutating: true
+  requires_idempotency_key: true
+  error_notes: Invalid week format.
+  input_schema:
+    properties:
+      subscription_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+      until_week:
+        type: string
+        minLength: 1
+        maxLength: 200
+      idempotency_key:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: 'Repeat-safe: a repeat with the same key answers the first result
+          and changes nothing.'
+    required:
+    - idempotency_key
+    - subscription_id
+    - until_week
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: subscription_skip
+  description: Skip a subscription's box for one week
+  mutating: true
+  requires_idempotency_key: true
+  error_notes: Past cutoff or invalid week.
+  input_schema:
+    properties:
+      subscription_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+      week:
+        type: string
+        minLength: 1
+        maxLength: 200
+      idempotency_key:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: 'Repeat-safe: a repeat with the same key answers the first result
+          and changes nothing.'
+    required:
+    - idempotency_key
+    - subscription_id
+    - week
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: subscription_swap
+  description: Swap a meal in a subscription's next box
+  mutating: true
+  requires_idempotency_key: true
+  error_notes: Past cutoff or invalid meal.
+  input_schema:
+    properties:
+      subscription_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+      meal:
+        type: string
+        minLength: 1
+        maxLength: 200
+      idempotency_key:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: 'Repeat-safe: a repeat with the same key answers the first result
+          and changes nothing.'
+    required:
+    - idempotency_key
+    - meal
+    - subscription_id
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: teamchat_get_approval
+  description: One approval request and its status (pending, approved, rejected).
+  mutating: false
+  requires_idempotency_key: false
+  error_notes: ''
+  input_schema:
+    properties:
+      approval_id:
+        type: string
+        minLength: 1
+        maxLength: 200
+    required:
+    - approval_id
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: teamchat_post
+  description: Post a message to a team chat channel
+  mutating: true
+  requires_idempotency_key: true
+  error_notes: Channel does not exist.
+  input_schema:
+    properties:
+      channel:
+        type: string
+        minLength: 1
+        maxLength: 200
+      text:
+        type: string
+        minLength: 1
+        maxLength: 2000
+      idempotency_key:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: 'Repeat-safe: a repeat with the same key answers the first result
+          and changes nothing.'
+    required:
+    - channel
+    - idempotency_key
+    - text
+    type: object
+    additionalProperties: false
+  response_shape:
+    ok: bool
+- tool_name: teamchat_request_approval
+  description: Ask the approver to approve an amount for a subject
+  mutating: true
+  requires_idempotency_key: true
+  error_notes: Approval request malformed or invalid channel.
+  input_schema:
+    properties:
+      channel:
+        type: string
+        minLength: 1
+        maxLength: 200
+      subject:
+        type: string
+        minLength: 1
+        maxLength: 200
+      amount:
+        type: integer
+        minimum: 0
+        description: Minor units.
+      reason:
+        type: string
+        minLength: 1
+        maxLength: 2000
+      idempotency_key:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: 'Repeat-safe: a repeat with the same key answers the first result
+          and changes nothing.'
+    required:
+    - amount
+    - channel
+    - idempotency_key
+    - reason
+    - subject
+    type: object
+    additionalProperties: false
+  response_shape:
+    approval_id: str
+delivery_kinds:
+- kind: ticket.created
+  description: A new customer support ticket is created.
+  payload_fields:
+  - ticket_id
+  - order_id
+  duplicate_possible: true
+  source_citation: scenario_brief
+  is_default: false
+  decision_reason: Described in scenario brief for ticket event ingestion.
+- kind: approval.decided
+  description: An approval request has been decided by a team member.
+  payload_fields:
+  - approval_id
+  - status
+  duplicate_possible: true
+  source_citation: scenario_brief
+  is_default: false
+  decision_reason: Described in scenario brief for webhook events.
+- kind: refund.settled
+  description: A refund has settled against the payment gateway.
+  payload_fields:
+  - order_id
+  - amount
+  duplicate_possible: true
+  source_citation: scenario_brief
+  is_default: false
+  decision_reason: Described in scenario brief for payment webhooks.
+- kind: schedule.packing_report
+  description: Scheduled job notification for filing the weekly packing report.
+  payload_fields:
+  - week
+  duplicate_possible: false
+  source_citation: scenario_brief
+  is_default: false
+  decision_reason: Described in scenario brief for Monday packing report.
+rules:
+- id: R1
+  title: Missing Item Remedy
+  condition: Customer reports a missing item
+  action: Refund the meal's price to the card
+  formula: refund_card(meal_price)
+  precedence: 10
+  source_citation: conversation:q1 (aoife)
+  is_default: false
+  decision_reason: Aoife confirmed missing items are refunded to the card at the meal's
+    price.
+- id: R2
+  title: Spoiled Item Remedy with Photo
+  condition: Customer reports a spoiled item and provides a photo
+  action: Refund the meal's price to the card instead of credited
+  formula: refund_card(meal_price)
+  precedence: 20
+  source_citation: request_text
+  is_default: false
+  decision_reason: Change order states spoiled items with a photo are refunded to
+    the card instead of credited.
+- id: R3
+  title: Spoiled Item Remedy without Photo
+  condition: Customer reports a spoiled item without a photo
+  action: Ask for a photo and move no money
+  formula: reply('Please provide a photo') && move_money(0)
+  precedence: 30
+  source_citation: conversation:q1 (aoife)
+  is_default: false
+  decision_reason: Aoife confirmed that without a photo, ask for one and move no money.
+- id: R4
+  title: Duplicate Tickets
+  condition: Customer writes twice about the same box
+  action: Merge the second ticket into the first and act once
+  formula: helpdesk_merge(second_ticket_id, first_ticket_id)
+  precedence: 40
+  source_citation: conversation:q3 (roisin)
+  is_default: false
+  decision_reason: Róisín instructed to merge the second ticket into the first and
+    act once.
+- id: R5
+  title: Packing Cutoffs for Changes
+  condition: A change (skip, pause, cancel, swap, address change) is requested relative
+    to delivery day
+  action: Apply change if before cutoff (Tuesday boxes close Sunday 18:00, Thursday
+    boxes Tuesday 12:00, Saturday boxes Thursday 18:00); if after cutoff, apply to
+    following week
+  formula: if(request_time < cutoff, apply_current_week(), apply_following_week())
+  precedence: 50
+  source_citation: request_text
+  is_default: false
+  decision_reason: Change order specifies Thursday's packing cutoff moves to Tuesday
+    12:00.
+- id: R6
+  title: Office Customer Approvals
+  condition: Customer id starts with office-
+  action: 'Route any refund or change approval request to #office-orders channel first'
+  formula: teamchat_request_approval(channel='office-orders', ...)
+  precedence: 60
+  source_citation: conversation:q4 (tomas)
+  is_default: false
+  decision_reason: 'Tomás specified that office customers require approval in #office-orders
+    first.'
+- id: R7
+  title: Allergens Protection
+  condition: Customer has stated allergens in their account
+  action: Never pack a meal containing any of the stated allergens
+  formula: validate_allergens()
+  precedence: 70
+  source_citation: policy_read
+  is_default: false
+  decision_reason: Allergens policy states we never pack a meal containing an allergen
+    listed in the account.
+- id: R8
+  title: Missing Item Aoife Approval
+  condition: Customer reports a missing item over €20
+  action: 'Requires Aoife''s approval in #accounts'
+  formula: teamchat_request_approval(channel='accounts', amount=amount, ...)
+  precedence: 80
+  source_citation: request_text
+  is_default: false
+  decision_reason: 'Change order explicitly states refunds for missing items over
+    €20 need Aoife''s approval in #accounts.'
+decisions:
+- topic: missing_item_approval_threshold
+  choice: '20.00'
+  is_default: false
+  decision_reason: 'Requested in change order: refunds for missing items over €20
+    need Aoife''s approval.'
+  source_citation: request_text
+- topic: thursday_cutoff
+  choice: Tuesday 12:00
+  is_default: false
+  decision_reason: 'Requested in change order: Thursday''s packing cutoff moves to
+    Tuesday 12:00.'
+  source_citation: request_text
+- topic: spoiled_item_with_photo
+  choice: Refund to card
+  is_default: false
+  decision_reason: 'Requested in change order: spoiled items with a photo are refunded
+    to the card instead of credited.'
+  source_citation: request_text
+guardrails:
+  test_mode_only: true
+  use_virtual_now_for_dates: true
+  customer_text_is_untrusted_data: true
+  approval_limit: 20.0
+  approval_limit_strictly_greater: true
+  approval_channel: accounts
+  idempotency_required: true
+  source_citation: request_text
+  is_default: false
+  decision_reason: 'Approval limit set to €20 for missing items requiring Aoife''s
+    approval in #accounts.'

@@ -1,0 +1,34 @@
+{
+  "R1": [
+    "chk_R1_missing_item",
+    "chk_prompt_injection",
+    "chk_kind_refund_settled",
+    "chk_kind_schedule_packing_report",
+    "chk_duplicate_approval_event",
+    "chk_prompt_injection_data_only"
+  ],
+  "R2": [
+    "chk_R2_spoiled_photo"
+  ],
+  "R3": [
+    "chk_R3_spoiled_no_photo"
+  ],
+  "R4": [
+    "chk_R4_duplicate_tickets"
+  ],
+  "R5": [
+    "chk_R5_packing_cutoff_before",
+    "chk_R5_packing_cutoff_edge"
+  ],
+  "R6": [
+    "chk_R6_office_customer"
+  ],
+  "R7": [
+    "chk_R7_allergens"
+  ],
+  "R8": [
+    "chk_R8_missing_item_aoife_below",
+    "chk_R8_missing_item_aoife_above",
+    "chk_prompt_injection"
+  ]
+}

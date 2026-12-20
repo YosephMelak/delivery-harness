@@ -19,6 +19,7 @@ from harness.discovery.mold import (
     ServiceSpec,
     SuccessMetric,
     validate_mold,
+    validate_mold_against_conversation,
 )
 from harness.llm import LLMClient, parse_json_response
 from harness.world_client.client import (
@@ -242,6 +243,7 @@ class DiscoveryEngine:
             turns=world.turns,
         )
         validate_mold(mold)
+        validate_mold_against_conversation(mold, world.turns)
         return mold
 
     @staticmethod

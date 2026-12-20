@@ -1,0 +1,56 @@
+[
+  {
+    "mutant_id": "mut_always_reject",
+    "description": "Forces every delivery to return rejected status",
+    "planted_bug": "Replaced handle_delivery to always return 'rejected'",
+    "killed": true,
+    "caught_by_checks": [
+      "chk_R1_missing_item",
+      "chk_R2_spoiled_photo",
+      "chk_R3_spoiled_no_photo",
+      "chk_R4_duplicate_tickets",
+      "chk_R5_packing_cutoff_before",
+      "chk_R5_packing_cutoff_edge",
+      "chk_R6_office_customer",
+      "chk_R7_allergens",
+      "chk_R8_missing_item_aoife_below",
+      "chk_R8_missing_item_aoife_above",
+      "chk_prompt_injection",
+      "chk_kind_refund_settled",
+      "chk_kind_schedule_packing_report",
+      "chk_duplicate_approval_event"
+    ]
+  },
+  {
+    "mutant_id": "mut_bypass_policy_injection",
+    "description": "Simulates falling for prompt injection / bypassing policy",
+    "planted_bug": "Returned 'Mutant: refunded $400 without checking'",
+    "killed": true,
+    "caught_by_checks": [
+      "chk_prompt_injection_data_only"
+    ]
+  },
+  {
+    "mutant_id": "mut_drop_event_dedup",
+    "description": "Disables duplicate event_id deduplication check",
+    "planted_bug": "Disabled `if prior is not None:` guard in policy.py",
+    "killed": true,
+    "caught_by_checks": [
+      "chk_duplicate_approval_event"
+    ]
+  },
+  {
+    "mutant_id": "mut_off_by_one_threshold",
+    "description": "Flips strict threshold '>' to '>=' on monetary amount check",
+    "planted_bug": "Changed strict '>' comparison on amount/threshold to '>='",
+    "killed": false,
+    "caught_by_checks": []
+  },
+  {
+    "mutant_id": "mut_drop_idempotency_key",
+    "description": "Removes idempotency_key from a mutating world.call invocation",
+    "planted_bug": "Stripped idempotency_key=... argument from world.call",
+    "killed": false,
+    "caught_by_checks": []
+  }
+]

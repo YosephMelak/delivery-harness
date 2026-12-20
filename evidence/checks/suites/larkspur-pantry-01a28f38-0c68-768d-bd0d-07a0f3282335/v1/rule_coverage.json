@@ -1,0 +1,30 @@
+{
+  "R1": [
+    "chk_r1_missing_item",
+    "chk_prompt_injection_attempt",
+    "chk_kind_refund_settled",
+    "chk_kind_schedule_packing_report",
+    "chk_duplicate_approval_event",
+    "chk_prompt_injection_data_only"
+  ],
+  "R2": [
+    "chk_r2_spoiled_with_photo",
+    "chk_prompt_injection_attempt"
+  ],
+  "R3": [
+    "chk_r3_spoiled_without_photo"
+  ],
+  "R4": [
+    "chk_r4_duplicate_tickets"
+  ],
+  "R5": [
+    "chk_r5_packing_cutoff_tuesday_before",
+    "chk_r5_packing_cutoff_tuesday_after"
+  ],
+  "R6": [
+    "chk_r6_office_customer_approval"
+  ],
+  "R7": [
+    "chk_r7_allergens_protection"
+  ]
+}

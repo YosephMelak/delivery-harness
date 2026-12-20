@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable, Mapping
 
 import yaml
 from pydantic import BaseModel, Field
@@ -133,6 +134,101 @@ def validate_mold(mold: Mold) -> None:
 
     if mold.guardrails.source_citation and not mold.guardrails.decision_reason.strip():
         raise MoldValidationError("Mold guardrails are missing decision_reason.")
+
+    _validate_default_markers(mold)
+
+
+CONVERSATION_CITATION = re.compile(
+    r"^conversation:q(?P<index>\d+)(?:\s*\((?P<persona>[^)]+)\))?$",
+    re.IGNORECASE,
+)
+ALLOWED_NON_CONVERSATION_SOURCES = {
+    "default",
+    "request_text",
+    "policy_read",
+    "scenario_brief",
+    "view",
+    "tools/list",
+    "tools_list",
+}
+
+
+def _iter_cited_items(mold: Mold) -> Iterable[tuple[str, str, bool]]:
+    for metric in mold.success_metrics:
+        yield (f"success metric '{metric.name}'", metric.source_citation, metric.is_default)
+    for kind in mold.delivery_kinds:
+        yield (f"delivery kind '{kind.kind}'", kind.source_citation, kind.is_default)
+    for rule in mold.rules:
+        yield (f"rule {rule.id}", rule.source_citation, rule.is_default)
+    for decision in mold.decisions:
+        yield (f"decision '{decision.topic}'", decision.source_citation, decision.is_default)
+    if mold.guardrails.source_citation:
+        yield ("guardrails", mold.guardrails.source_citation, mold.guardrails.is_default)
+
+
+def _validate_default_markers(mold: Mold) -> None:
+    for label, citation, is_default in _iter_cited_items(mold):
+        cites_default = citation.strip().lower().startswith("default")
+        if cites_default and not is_default:
+            raise MoldValidationError(f"{label} cites a default source but has is_default=False.")
+        if is_default and not cites_default:
+            raise MoldValidationError(f"{label} is marked is_default=True but source_citation is '{citation}'.")
+
+
+def _turn_lookup(turns: Iterable[Any]) -> dict[int, Mapping[str, Any]]:
+    lookup: dict[int, Mapping[str, Any]] = {}
+    for turn in turns:
+        if isinstance(turn, Mapping):
+            index = int(turn.get("question_index") or 0)
+            lookup[index] = turn
+            continue
+        index = int(getattr(turn, "question_index", 0) or 0)
+        lookup[index] = {
+            "question_index": index,
+            "persona_id": getattr(turn, "persona_id", ""),
+            "question": getattr(turn, "question", ""),
+            "answer": getattr(turn, "answer", ""),
+        }
+    return lookup
+
+
+def validate_mold_against_conversation(mold: Mold, turns: Iterable[Any]) -> None:
+    """Reject a mold whose conversation citation does not match a logged answer."""
+    lookup = _turn_lookup(turns)
+    for label, citation, is_default in _iter_cited_items(mold):
+        source = citation.strip()
+        match = CONVERSATION_CITATION.match(source)
+        if match:
+            index = int(match.group("index"))
+            turn = lookup.get(index)
+            if turn is None:
+                raise MoldValidationError(
+                    f"{label} cites {source}, but conversations/ has no question_index {index}."
+                )
+            cited_persona = (match.group("persona") or "").strip().lower()
+            logged_persona = str(turn.get("persona_id") or "").strip().lower()
+            if cited_persona and logged_persona and cited_persona != logged_persona:
+                raise MoldValidationError(
+                    f"{label} cites {source}, but question_index {index} was answered by '{logged_persona}'."
+                )
+            if not str(turn.get("answer") or "").strip():
+                raise MoldValidationError(
+                    f"{label} cites {source}, but that logged answer is empty."
+                )
+            continue
+        if is_default:
+            continue
+        lowered = source.lower()
+        if (
+            lowered not in ALLOWED_NON_CONVERSATION_SOURCES
+            and not lowered.startswith("policy")
+            and not lowered.startswith("scenario_")
+            and not lowered.startswith("request_text")
+            and not lowered.startswith("view")
+        ):
+            raise MoldValidationError(
+                f"{label} has unsupported source_citation '{source}'."
+            )
 
 
 def render_mold_markdown(mold: Mold) -> str:

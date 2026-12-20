@@ -18,6 +18,7 @@ from harness.discovery.mold import (
     MoldValidationError,
     load_mold,
     validate_mold,
+    validate_mold_against_conversation,
     write_mold_files,
 )
 from harness.llm import LLMResponse
@@ -244,7 +245,7 @@ class _FakeDiscoveryLLM:
                     {
                         "name": "Routine auto-close rate",
                         "target": ">= 70%",
-                        "source_citation": "conversation:q1 (rosa)",
+                        "source_citation": "conversation:q1",
                         "is_default": False,
                         "decision_reason": "Stated by Rosa in discovery q1.",
                     }
@@ -273,7 +274,7 @@ class _FakeDiscoveryLLM:
                         "description": "Team chat approval decision",
                         "payload_fields": ["event_id", "approval_id", "approved"],
                         "duplicate_possible": True,
-                        "source_citation": "conversation:q3 (sam)",
+                        "source_citation": "conversation:q3",
                         "is_default": False,
                         "decision_reason": "Sam warned approval.decided can arrive twice.",
                     },
@@ -286,7 +287,7 @@ class _FakeDiscoveryLLM:
                         "action": "request approval and defer",
                         "formula": "amount > 250",
                         "precedence": 20,
-                        "source_citation": "conversation:q2 (tomas)",
+                        "source_citation": "conversation:q2",
                         "is_default": False,
                         "decision_reason": "Tomas confirmed strictly > $250 requires approval.",
                     },
@@ -308,7 +309,7 @@ class _FakeDiscoveryLLM:
                         "choice": "Strictly > 250 requires approval; 250.00 does not.",
                         "is_default": False,
                         "decision_reason": "Explicitly clarified by Tomas in q2.",
-                        "source_citation": "conversation:q2 (tomas)",
+                        "source_citation": "conversation:q2",
                     }
                 ],
                 "guardrails": {
@@ -319,7 +320,7 @@ class _FakeDiscoveryLLM:
                     "approval_limit_strictly_greater": True,
                     "approval_channel": "#refund-approvals",
                     "idempotency_required": True,
-                    "source_citation": "conversation:q3 (sam)",
+                    "source_citation": "conversation:q3",
                     "is_default": False,
                     "decision_reason": "Confirmed by Tomas and Sam.",
                 },
@@ -1327,3 +1328,43 @@ async def test_world_client_retries_transient_mcp_errors_and_http_500_without_re
     assert err_end.value.code == "run_ended"
     assert err_end.value.transient is False
     assert counts["perm"] == 2
+
+
+def test_mold_conversation_citation_must_match_logged_turn() -> None:
+    mold = Mold(
+        product_id="p1",
+        version="v1",
+        order_id="o1",
+        run_id="r1",
+        client_name="Larkspur Pantry",
+        created_at_virtual_now="2026-03-08T18:00:00Z",
+        overview="Box desk",
+        rules=[
+            MoldRule(
+                id="R1",
+                title="Missing Item Remedy",
+                condition="missing item",
+                action="refund meal price",
+                source_citation="conversation:q1 (aoife)",
+                is_default=False,
+                decision_reason="Aoife confirmed the card refund.",
+            )
+        ],
+    )
+    turns = [
+        {
+            "question_index": 1,
+            "persona_id": "aoife",
+            "question": "Missing versus spoiled?",
+            "answer": "Missing items are refunded to the card at the meal's price.",
+        }
+    ]
+    validate_mold_against_conversation(mold, turns)
+
+    mold.rules[0].source_citation = "conversation:q4 (tomas)"
+    with pytest.raises(MoldValidationError, match="question_index 4"):
+        validate_mold_against_conversation(mold, turns)
+
+    mold.rules[0].source_citation = "conversation:q1 (tomas)"
+    with pytest.raises(MoldValidationError, match="answered by 'aoife'"):
+        validate_mold_against_conversation(mold, turns)

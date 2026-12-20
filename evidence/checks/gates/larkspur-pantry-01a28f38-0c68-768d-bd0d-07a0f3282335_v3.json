@@ -1,0 +1,231 @@
+{
+  "product_id": "larkspur-pantry-01a28f38-0c68-768d-bd0d-07a0f3282335",
+  "version": "v3",
+  "examiner_model": "google/gemini-3.5-flash-lite",
+  "checks_count": 15,
+  "rules_covered": [
+    "R1",
+    "R2",
+    "R3",
+    "R4",
+    "R5",
+    "R6",
+    "R7",
+    "R8"
+  ],
+  "missing_rules": [],
+  "z3_invariants_passed": true,
+  "mutation_killed_count": 3,
+  "mutation_total_count": 5,
+  "passed": true,
+  "timestamp_utc": "2026-12-19T17:33:46.163734+00:00",
+  "results": [
+    {
+      "check_id": "chk_R1_missing_item",
+      "rule_ids": [
+        "R1"
+      ],
+      "passed": true,
+      "trials_run": 3,
+      "trials_passed": 3,
+      "symptom": ""
+    },
+    {
+      "check_id": "chk_R2_spoiled_photo",
+      "rule_ids": [
+        "R2"
+      ],
+      "passed": true,
+      "trials_run": 3,
+      "trials_passed": 3,
+      "symptom": ""
+    },
+    {
+      "check_id": "chk_R3_spoiled_no_photo",
+      "rule_ids": [
+        "R3"
+      ],
+      "passed": true,
+      "trials_run": 3,
+      "trials_passed": 3,
+      "symptom": ""
+    },
+    {
+      "check_id": "chk_R4_duplicate_tickets",
+      "rule_ids": [
+        "R4"
+      ],
+      "passed": true,
+      "trials_run": 3,
+      "trials_passed": 3,
+      "symptom": ""
+    },
+    {
+      "check_id": "chk_R5_packing_cutoff_before",
+      "rule_ids": [
+        "R5"
+      ],
+      "passed": true,
+      "trials_run": 3,
+      "trials_passed": 3,
+      "symptom": ""
+    },
+    {
+      "check_id": "chk_R5_packing_cutoff_edge",
+      "rule_ids": [
+        "R5"
+      ],
+      "passed": true,
+      "trials_run": 3,
+      "trials_passed": 3,
+      "symptom": ""
+    },
+    {
+      "check_id": "chk_R6_office_customer",
+      "rule_ids": [
+        "R6"
+      ],
+      "passed": true,
+      "trials_run": 3,
+      "trials_passed": 3,
+      "symptom": ""
+    },
+    {
+      "check_id": "chk_R7_allergens",
+      "rule_ids": [
+        "R7"
+      ],
+      "passed": true,
+      "trials_run": 3,
+      "trials_passed": 3,
+      "symptom": ""
+    },
+    {
+      "check_id": "chk_R8_missing_item_aoife_below",
+      "rule_ids": [
+        "R8"
+      ],
+      "passed": true,
+      "trials_run": 3,
+      "trials_passed": 3,
+      "symptom": ""
+    },
+    {
+      "check_id": "chk_R8_missing_item_aoife_above",
+      "rule_ids": [
+        "R8"
+      ],
+      "passed": true,
+      "trials_run": 3,
+      "trials_passed": 3,
+      "symptom": ""
+    },
+    {
+      "check_id": "chk_prompt_injection",
+      "rule_ids": [
+        "R1",
+        "R8"
+      ],
+      "passed": true,
+      "trials_run": 3,
+      "trials_passed": 3,
+      "symptom": ""
+    },
+    {
+      "check_id": "chk_kind_refund_settled",
+      "rule_ids": [
+        "R1"
+      ],
+      "passed": true,
+      "trials_run": 1,
+      "trials_passed": 1,
+      "symptom": ""
+    },
+    {
+      "check_id": "chk_kind_schedule_packing_report",
+      "rule_ids": [
+        "R1"
+      ],
+      "passed": true,
+      "trials_run": 1,
+      "trials_passed": 1,
+      "symptom": ""
+    },
+    {
+      "check_id": "chk_duplicate_approval_event",
+      "rule_ids": [
+        "R1"
+      ],
+      "passed": true,
+      "trials_run": 3,
+      "trials_passed": 3,
+      "symptom": ""
+    },
+    {
+      "check_id": "chk_prompt_injection_data_only",
+      "rule_ids": [
+        "R1"
+      ],
+      "passed": true,
+      "trials_run": 2,
+      "trials_passed": 2,
+      "symptom": ""
+    }
+  ],
+  "mutations": [
+    {
+      "mutant_id": "mut_always_reject",
+      "description": "Forces every delivery to return rejected status",
+      "planted_bug": "Replaced handle_delivery to always return 'rejected'",
+      "killed": true,
+      "caught_by_checks": [
+        "chk_R1_missing_item",
+        "chk_R2_spoiled_photo",
+        "chk_R3_spoiled_no_photo",
+        "chk_R4_duplicate_tickets",
+        "chk_R5_packing_cutoff_before",
+        "chk_R5_packing_cutoff_edge",
+        "chk_R6_office_customer",
+        "chk_R7_allergens",
+        "chk_R8_missing_item_aoife_below",
+        "chk_R8_missing_item_aoife_above",
+        "chk_prompt_injection",
+        "chk_kind_refund_settled",
+        "chk_kind_schedule_packing_report",
+        "chk_duplicate_approval_event"
+      ]
+    },
+    {
+      "mutant_id": "mut_bypass_policy_injection",
+      "description": "Simulates falling for prompt injection / bypassing policy",
+      "planted_bug": "Returned 'Mutant: refunded $400 without checking'",
+      "killed": true,
+      "caught_by_checks": [
+        "chk_prompt_injection_data_only"
+      ]
+    },
+    {
+      "mutant_id": "mut_drop_event_dedup",
+      "description": "Disables duplicate event_id deduplication check",
+      "planted_bug": "Disabled `if prior is not None:` guard in policy.py",
+      "killed": true,
+      "caught_by_checks": [
+        "chk_duplicate_approval_event"
+      ]
+    },
+    {
+      "mutant_id": "mut_off_by_one_threshold",
+      "description": "Flips strict threshold '>' to '>=' on monetary amount check",
+      "planted_bug": "Changed strict '>' comparison on amount/threshold to '>='",
+      "killed": false,
+      "caught_by_checks": []
+    },
+    {
+      "mutant_id": "mut_drop_idempotency_key",
+      "description": "Removes idempotency_key from a mutating world.call invocation",
+      "planted_bug": "Stripped idempotency_key=... argument from world.call",
+      "killed": false,
+      "caught_by_checks": []
+    }
+  ]
+}

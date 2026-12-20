@@ -102,5 +102,13 @@ Reconciled across all `13` delivery log files.
 * **Active policy across all `122` logged stages:** `tpm-split`.
 * **Models recorded:** `gemini-3.1-flash-lite-preview` (`50` rows), `google/gemini-3.1-flash-lite-preview` (`25` rows), `gemini-3.5-flash-lite` (`12` rows), `google/gemini-3.5-flash-lite` (`35` rows).
 * Friday Larkspur runs used `google/gemini-3.5-flash-lite` for every logged stage, including `evaluate`.
-* **Routing changes executed and measured:** **None logged.** `ledger/routing_changes.jsonl` does not exist. No controlled `tpm-split` vs `balanced`/`all-strong` comparison with before/after token, latency, and pass-rate effect is recorded.
+* Ledger totals still add up to `122` rows, `767,049` tokens, `3975.2481 s`, and `$0.357192`. Of the `68` rows with `cost: 0.0`, `8` are zero-token implement rows and `60` are earlier stages whose gateway did not return a metered USD cost.
+* Delivery watch events: `1013` rows, `44,928` tokens, `$0.00656` recorded delivery cost, with `270` rows carrying a non-zero `cost_usd`.
+
+| Model family | Stage rows | Mean tokens | Mean time (s) | Mean recorded cost | Pass rate | Zero-cost rows |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| gemini-3.1-flash-lite | 75 | 6642.3 | 34.67 | $0.00096 | 72/75 | 51 |
+| gemini-3.5-flash-lite | 47 | 5720.8 | 29.2553 | $0.006069 | 39/47 | 17 |
+
+* **Routing change record:** `ledger/routing_changes.jsonl` documents the Friday model switch from the 3.1 family to `google/gemini-3.5-flash-lite` under the same `tpm-split` policy. The measured effect above is reconciled from `ledger/*.jsonl` after the runs. The 3.1 cost mean is understated because most of those rows were unmetered. No controlled `tpm-split` vs `balanced`/`all-strong` accuracy experiment was run.
 

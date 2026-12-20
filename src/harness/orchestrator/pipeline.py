@@ -178,6 +178,9 @@ class StagePipeline:
         )
         print(f"[PIPELINE] analyse done ({time.perf_counter() - t0:.1f}s) rules={len(mold.rules)}", flush=True)
         write_mold_files(mold, repo_dir)
+        harness_molds = self.conversations_dir.parent / "molds" / product_id
+        write_mold_files(mold, harness_molds)
+        write_mold_files(mold, harness_molds / "versions" / version)
         analyse_commit = await asyncio.to_thread(
             self.git_manager.commit_changes,
             repo_dir,

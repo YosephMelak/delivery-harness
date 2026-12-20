@@ -83,10 +83,14 @@ Architecture detail is in [DESIGN.md](DESIGN.md). Claims, backing files, and kno
 | `conversations/` | Discovery transcripts that produced each mold |
 | `deliveries/` | Live delivery records for submitted Sim Hours runs |
 | `molds/` | Copies of product molds held in this harness repository |
+| `evidence/checks/` | Friday gate, mutation, invariant, and suite records copied into this repository |
 | `RELEASES.md` | Released versions, commits, times, and Sim Hours runs |
 | `RESULTS.md` | Reconciled cost, time, and delivery figures |
 | `CLAIMS.md` | Claims, known gaps, and a client trust note |
 | `DESIGN.md` | Front door, discovery, routing, checks, deployment, and change-over |
+| `MOLD_TRACE.md` | One Friday rule traced from question to logged answer to mold decision |
+| `TRACEABILITY.md` | Friday issue, ledger, and `RELEASES.md` rows for the shipped commits |
+| `RUNBOOK.md` | How to read handled, rejected, and deferred deliveries |
 | `../checks-repo/` | Live holdout suites, gates, invariants, and mutation results |
 
 `workdir/` is a gitignored runtime directory. It holds the Front Door database, product working copies, application state, and spend files. Do not commit `.env`, private keys, or `workdir/`.
